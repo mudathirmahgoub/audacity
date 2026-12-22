@@ -109,7 +109,8 @@
     }
     <div class="buttons">
       <button type="button" class="btn" (click)="close()">Cancel</button>
-      <button type="submit" class="btn btn-primary" [disabled]="busy()">
+      <!-- Focused when the dialog opens, rather than the file name: no keyboard pops up on a phone. -->
+      <button type="submit" class="btn btn-primary" [disabled]="busy()" autofocus>
         @if (busy()) {
           <span class="spinner small"></span>
         } @else {

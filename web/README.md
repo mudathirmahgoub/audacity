@@ -93,6 +93,7 @@ npx playwright test   # end-to-end tests in Chromium: editing, recording with a 
 npx playwright install firefox && npx playwright test -c playwright.firefox.config.ts
                       # the format and phone tests in Firefox, at a phone's size
 LIVE_URL=https://…/ npx playwright test -c playwright.live.config.ts   # against a deployed site
+node scripts/android/run.cjs <url>   # on an Android emulator or phone, by adb: see the script
 ```
 
 `npm run build` writes the site to `dist/`. Its paths are relative and it needs no server of its own:
