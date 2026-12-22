@@ -1,6 +1,7 @@
 import { Injectable, signal } from '@angular/core';
 
 import { Params } from './effects';
+import { ENGINE_VERSION } from './engine-version';
 
 export interface Analysis {
   peakDb: number;
@@ -30,7 +31,7 @@ export class Engine {
   /** Number of jobs in the worker. */
   readonly busy = signal(0);
 
-  private readonly worker = new Worker('engine/engine-worker.js');
+  private readonly worker = new Worker(`engine/engine-worker.js?v=${ENGINE_VERSION}`);
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
 

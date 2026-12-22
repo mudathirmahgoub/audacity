@@ -20,19 +20,21 @@ const sessions = new Map();
 
 let codecs = null;
 let ffmpeg = null;
+// The version of this worker's URL (?v=…), for the files it loads: never an old one from a cache.
+const version = typeof self === 'undefined' ? '' : self.location.search;
 
 function loadCodecs() {
   if (!codecs) {
-    importScripts('audacity-codecs.js');
-    codecs = AudacityCodecs({ locateFile: (file) => file });
+    importScripts('audacity-codecs.js' + version);
+    codecs = AudacityCodecs({ locateFile: (file) => file + version });
   }
   return codecs;
 }
 
 function loadFFmpeg() {
   if (!ffmpeg) {
-    importScripts('audacity-ffmpeg.js');
-    ffmpeg = AudacityFFmpeg({ locateFile: (file) => file });
+    importScripts('audacity-ffmpeg.js' + version);
+    ffmpeg = AudacityFFmpeg({ locateFile: (file) => file + version });
   }
   return ffmpeg;
 }

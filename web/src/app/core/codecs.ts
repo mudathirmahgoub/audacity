@@ -1,5 +1,7 @@
 import { Injectable, signal } from '@angular/core';
 
+import { ENGINE_VERSION } from './engine-version';
+
 export interface DecodedAudio {
   channels: Float32Array[];
   sampleRate: number;
@@ -31,7 +33,7 @@ export class Codecs {
 
   private get w(): Worker {
     if (!this.worker) {
-      this.worker = new Worker('engine/codecs-worker.js');
+      this.worker = new Worker(`engine/codecs-worker.js?v=${ENGINE_VERSION}`);
       this.worker.onmessage = ({ data }) => {
         const job = this.pending.get(data.id);
         if (!job) return;

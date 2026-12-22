@@ -1,6 +1,7 @@
 import { Injectable, inject, signal } from '@angular/core';
 
 import { resample } from './audio';
+import { ENGINE_VERSION } from './engine-version';
 import { Project } from './project';
 
 /**
@@ -42,7 +43,7 @@ export class Recorder {
       void this.context?.close();
       this.context = new AudioContext();
     }
-    await this.context.audioWorklet.addModule('engine/recorder-worklet.js');
+    await this.context.audioWorklet.addModule(`engine/recorder-worklet.js?v=${ENGINE_VERSION}`);
     const source = this.context.createMediaStreamSource(this.stream);
     this.node = new AudioWorkletNode(this.context, 'recorder-processor');
     this.chunks = [];

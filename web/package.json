@@ -3,10 +3,13 @@
   "version": "0.1.0",
   "scripts": {
     "ng": "ng",
+    "prestart": "node scripts/engine-version.mjs",
     "start": "ng serve",
+    "prebuild": "node scripts/engine-version.mjs",
     "build": "ng build",
     "wasm": "native/build.sh",
     "test:engine": "node scripts/test-engine.mjs",
+    "pretest": "node scripts/engine-version.mjs",
     "test": "ng test --watch=false",
     "e2e": "playwright test"
   },

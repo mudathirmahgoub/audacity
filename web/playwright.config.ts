@@ -11,7 +11,7 @@ export default defineConfig({
   },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } } }],
   webServer: {
-    command: 'npx ng serve --port 4310',
+    command: 'npm start -- --port 4310',
     url: 'http://localhost:4310/',
     reuseExistingServer: true,
     timeout: 120_000,

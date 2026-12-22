@@ -8,9 +8,11 @@
  *   <- { id, ok: true, channels } | { id, ok: true, result } | { id, ok: false, error }
  *   <- { type: 'ready', version } once loaded, or { type: 'failed', error }
  */
-importScripts('audacity-engine.js');
+// The version of this worker's URL (?v=…), for the files it loads: never an old one from a cache.
+const version = self.location.search;
+importScripts('audacity-engine.js' + version);
 
-const engine = AudacityEngine({ locateFile: (file) => file }).then(
+const engine = AudacityEngine({ locateFile: (file) => file + version }).then(
   (module) => {
     postMessage({ type: 'ready', version: module.version() });
     return module;
