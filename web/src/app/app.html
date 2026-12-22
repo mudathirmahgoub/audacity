@@ -32,14 +32,14 @@
       </button>
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn wide-only"
         [title]="themes.theme() === 'dark' ? 'Switch to the light theme' : 'Switch to the dark theme'"
         [attr.aria-label]="themes.theme() === 'dark' ? 'Switch to the light theme' : 'Switch to the dark theme'"
         (click)="themes.toggle()"
       >
         <i class="codicon codicon-color-mode" aria-hidden="true"></i>
       </button>
-      <button type="button" class="icon-btn" title="About and keyboard shortcuts" aria-label="About" (click)="openAbout()">
+      <button type="button" class="icon-btn wide-only" title="About and keyboard shortcuts" aria-label="About" (click)="openAbout()">
         <i class="codicon codicon-info" aria-hidden="true"></i>
       </button>
     </div>
@@ -87,6 +87,17 @@
   <div class="body">
     <aside id="effects" class="sidebar" [attr.inert]="sidebarOpen() ? null : ''">
       <app-effects-list [active]="effectId()" (picked)="pickEffect($event)" />
+      @if (narrow()) {
+        <div class="drawer-footer">
+          <button type="button" class="btn" (click)="themes.toggle()">
+            <i class="codicon codicon-color-mode" aria-hidden="true"></i>
+            {{ themes.theme() === 'dark' ? 'Light theme' : 'Dark theme' }}
+          </button>
+          <button type="button" class="btn" (click)="openAbout()">
+            <i class="codicon codicon-info" aria-hidden="true"></i> About
+          </button>
+        </div>
+      }
     </aside>
     <div class="backdrop" (click)="sidebarOpen.set(false)"></div>
 

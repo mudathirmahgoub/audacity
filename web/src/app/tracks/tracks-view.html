@@ -7,7 +7,7 @@
 >
   <div #lanes class="lanes">
     <div class="ruler-row">
-      <div class="corner" [style.width.px]="headerWidth">
+      <div class="corner" [style.width.px]="headerWidth()">
         <span class="mono">{{ project.tracks().length }} {{ project.tracks().length === 1 ? 'track' : 'tracks' }}</span>
       </div>
       <canvas
@@ -20,8 +20,8 @@
 
     <div class="rows">
       @for (track of project.tracks(); track track.id; let i = $index, first = $first, last = $last) {
-        <div class="row" [class.selected]="track.selected" [class.muted]="track.mute">
-          <div class="header" [style.width.px]="headerWidth" (click)="onHeaderClick($event, track)">
+        <div class="row" [class.selected]="track.selected" [class.muted]="track.mute" [class.narrow]="narrow()">
+          <div class="header" [style.width.px]="headerWidth()" (click)="onHeaderClick($event, track)">
             <div class="title">
               <button
                 type="button"
@@ -144,7 +144,7 @@
       }
     </div>
 
-    <div class="overlay" [style.left.px]="headerWidth">
+    <div class="overlay" [style.left.px]="headerWidth()">
       @if (selectionBox(); as box) {
         <div class="sel-edge" [style.left.px]="box.left"></div>
         <div class="sel-edge" [style.left.px]="box.left + box.width"></div>
@@ -159,7 +159,7 @@
   </div>
 
   <div class="scrollbar-row" [class.hidden]="thumb().hidden">
-    <div [style.width.px]="headerWidth"></div>
+    <div [style.width.px]="headerWidth()"></div>
     <div #scrollbar class="scrollbar" (pointerdown)="onScrollbarDown($event)">
       <div
         class="thumb"

@@ -4,12 +4,19 @@
  * handles through FFmpeg, FFmpeg's (audacity-ffmpeg.wasm, loaded only when needed).
  * Files never leave the browser.
  *
- *   -> { id, op: 'decode', bytes: Uint8Array, name }
+ *   -> { id, op: 'decode', file: File | Blob | Uint8Array, name }   (read on demand, never whole)
  *   <- { id, ok: true, result: { channels, sampleRate, info, decoder } }
  *   -> { id, op: 'encode', format, options, channels, sampleRate }   (format 'ffmpeg:m4a' for FFmpeg)
  *   <- { id, ok: true, result: [Uint8Array...] }
  *   -> { id, op: 'sndfileFormats', channels, sampleRate }
+ *
+ * Long exports are streamed, so that a recording is never copied whole:
+ *   -> { id, op: 'encodeStart', session, format, options, channels, sampleRate, frames }
+ *   -> { id, op: 'encodeWrite', session, channels: [Float32Array...] }   (a slice; any number)
+ *   -> { id, op: 'encodeFinish', session }  <- { id, ok: true, result: [Uint8Array...] }
  */
+
+const sessions = new Map();
 
 let codecs = null;
 let ffmpeg = null;
@@ -43,7 +50,13 @@ function messageOf(module, error) {
  * The decoders to try, in order, as Audacity's importers would claim the file:
  * by its first bytes, then by its extension; libsndfile and FFmpeg last.
  */
-function decodersFor(bytes, name) {
+function head(file, n) {
+  if (file instanceof Uint8Array) return file.subarray(0, n);
+  return new Uint8Array(new FileReaderSync().readAsArrayBuffer(file.slice(0, n)));
+}
+
+function decodersFor(file, name) {
+  const bytes = head(file, 64);
   const ext = (name.match(/\.([^.]+)$/)?.[1] ?? '').toLowerCase();
   const tag = (offset, n) => String.fromCharCode(...bytes.subarray(offset, offset + n));
   const list = [];
@@ -67,12 +80,12 @@ function decodersFor(bytes, name) {
   return [...new Set(list)];
 }
 
-async function decode(bytes, name) {
+async function decode(file, name) {
   const errors = [];
-  for (const decoder of decodersFor(bytes, name)) {
+  for (const decoder of decodersFor(file, name)) {
     const module = await (decoder === 'ffmpeg' ? loadFFmpeg() : loadCodecs());
     try {
-      const result = decoder === 'ffmpeg' ? module.decode(bytes, name) : module.decode(decoder, bytes);
+      const result = decoder === 'ffmpeg' ? module.decode(file, name) : module.decode(decoder, file);
       return { ...result, decoder };
     } catch (error) {
       errors.push(`${decoder}: ${messageOf(module, error)}`);
@@ -87,7 +100,7 @@ onmessage = async ({ data }) => {
   try {
     let result;
     if (data.op === 'decode') {
-      result = await decode(data.bytes, data.name);
+      result = await decode(data.file, data.name);
       postMessage({ id, ok: true, result }, result.channels.map((c) => c.buffer));
       return;
     }
@@ -99,6 +112,38 @@ onmessage = async ({ data }) => {
         module = await loadCodecs();
         result = module.encode(data.format, data.options, data.channels, data.sampleRate);
       }
+      postMessage({ id, ok: true, result }, result.map((f) => f.buffer));
+      return;
+    }
+    if (data.op === 'encodeStart') {
+      const ffmpegFormat = data.format.startsWith('ffmpeg:');
+      module = await (ffmpegFormat ? loadFFmpeg() : loadCodecs());
+      const session = ffmpegFormat
+        ? new module.Session(data.format.slice(7), data.options, data.channels, data.sampleRate)
+        : new module.Session(data.format, data.options, data.channels, data.sampleRate, data.frames);
+      sessions.set(data.session, { module, session, ffmpegFormat });
+      postMessage({ id, ok: true, result: null });
+      return;
+    }
+    if (data.op === 'encodeWrite' || data.op === 'encodeFinish') {
+      const entry = sessions.get(data.session);
+      if (!entry) throw new Error('The export was cancelled.');
+      module = entry.module;
+      try {
+        if (data.op === 'encodeWrite') {
+          entry.session.write(data.channels);
+          postMessage({ id, ok: true, result: null });
+          return;
+        }
+        const out = entry.session.finish();
+        result = entry.ffmpegFormat ? [out] : out;
+      } catch (error) {
+        sessions.delete(data.session);
+        entry.session.delete();
+        throw error;
+      }
+      sessions.delete(data.session);
+      entry.session.delete();
       postMessage({ id, ok: true, result }, result.map((f) => f.buffer));
       return;
     }

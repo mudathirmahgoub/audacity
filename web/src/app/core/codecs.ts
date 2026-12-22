@@ -61,14 +61,38 @@ export class Codecs {
     });
   }
 
-  decode(bytes: Uint8Array, name: string): Promise<DecodedAudio> {
-    return this.call({ op: 'decode', bytes, name }, [bytes.buffer]);
+  /** The file is read by the worker on demand, never whole: long recordings fit in a phone. */
+  decode(file: Blob, name: string): Promise<DecodedAudio> {
+    return this.call({ op: 'decode', file, name });
   }
 
-  /** `format`: sndfile, mp3, ogg, flac, opus, mp2, wavpack, or ffmpeg:m4a|ac3|amr|wma. */
-  encode(format: string, options: Record<string, unknown>, channels: Float32Array[], sampleRate: number): Promise<Uint8Array[]> {
-    return this.call({ op: 'encode', format, options, channels, sampleRate });
+  /**
+   * Encodes, in `format` (sndfile, mp3, ogg, flac, opus, mp2, wavpack, or ffmpeg:m4a|ac3|amr|wma),
+   * `frames` frames, read a slice at a time by `read(from, to)`, so that a
+   * long recording is never copied whole: only a slice is in flight at a time.
+   */
+  async encodeStream(
+    format: string,
+    options: Record<string, unknown>,
+    numChannels: number,
+    sampleRate: number,
+    frames: number,
+    read: (from: number, to: number) => Float32Array[],
+    progress?: (fraction: number) => void,
+  ): Promise<Uint8Array[]> {
+    const session = this.nextSession++;
+    await this.call({ op: 'encodeStart', session, format, options, channels: numChannels, sampleRate, frames });
+    const slice = Math.max(1, Math.round(sampleRate * 10));
+    for (let from = 0; from < frames; from += slice) {
+      const to = Math.min(frames, from + slice);
+      const channels = read(from, to);
+      await this.call({ op: 'encodeWrite', session, channels }, channels.map((c) => c.buffer));
+      progress?.(to / frames);
+    }
+    return this.call({ op: 'encodeFinish', session });
   }
+
+  private nextSession = 1;
 
   sndfileFormats(channels: number, sampleRate: number): Promise<SndfileFormat[]> {
     return this.call({ op: 'sndfileFormats', channels, sampleRate });

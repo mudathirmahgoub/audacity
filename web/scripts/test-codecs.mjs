@@ -123,6 +123,30 @@ for (const [name, format, options, rate] of [['MP3', 'mp3', { mode: 'CBR', bitra
   }
 }
 
+// Exports are written slice by slice (Session): uneven slices give the same file as one.
+{
+  const rate = 44100;
+  const input = tone(rate, 1.3);
+  const sliced = (session) => {
+    for (let pos = 0; pos < input[0].length; pos += 10007) session.write(input.map((c) => c.subarray(pos, pos + 10007)));
+    return session.finish();
+  };
+  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  for (const [format, options] of [['sndfile', { format: 0x010002 }], ['sndfile', { format: 0x010006 }], ['mp3', {}], ['ogg', {}],
+    ['flac', { bitDepth: '24' }], ['opus', {}], ['mp2', {}], ['wavpack', { hybrid: true, correction: true }]]) {
+    const one = m.encode(format, options, input, rate);
+    const many = sliced(new m.Session(format, options, 2, rate, input[0].length));
+    // Ogg streams get a serial number of the time, and Opus a random one: compare their length only.
+    const ok = format === 'ogg' || format === 'opus' ? Math.abs(one[0].length - many[0].length) < 64 : one.every((f, i) => same(f, many[i]));
+    check(`sliced = whole: ${format} ${JSON.stringify(options)}`, ok, `${many[0].length} B`);
+  }
+  for (const format of ['m4a', 'ac3', 'wma']) {
+    const one = ff.encode(format, {}, input, rate);
+    const many = sliced(new ff.Session(format, {}, 2, rate));
+    check(`sliced = whole: FFmpeg ${format}`, same(one, many), `${many.length} B`);
+  }
+}
+
 const formats = m.sndfileFormats(2, 44100);
 check('libsndfile formats', formats.length > 15, formats.map((f) => `${f.extension}(${f.encodings.length})`).join(' '));
 try {

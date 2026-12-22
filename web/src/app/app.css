@@ -446,3 +446,40 @@
 .narrow .btn.play {
   min-width: 0;
 }
+
+/* Phones: the theme and About are in the drawer, so that Play fits. */
+.narrow .wide-only {
+  display: none;
+}
+
+.narrow .sidebar {
+  display: flex;
+  flex-direction: column;
+}
+
+.narrow .sidebar app-effects-list {
+  flex: 1;
+  min-height: 0;
+}
+
+.drawer-footer {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  padding: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.narrow .topbar {
+  gap: 4px;
+  padding: 0 6px;
+}
+
+.narrow .btn.record,
+.narrow .btn.play {
+  padding: 0 10px;
+}
+
+.narrow .brand img {
+  height: 28px;
+}

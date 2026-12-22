@@ -4,7 +4,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 export default defineConfig({
   testDir: 'e2e',
-  testMatch: 'formats.spec.ts',
+  testMatch: /(formats|mobile)\.spec\.ts/,
   timeout: 90_000,
   fullyParallel: true,
   reporter: 'list',

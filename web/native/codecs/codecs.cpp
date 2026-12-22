@@ -4,7 +4,7 @@
  *
  * Audacity's importers and exporters (au3/modules/import-export/mod-*) drive
  * these libraries; this file drives the same libraries, with the same options,
- * on memory instead of files, so that a page can read and write audio files:
+ * so that a page can read and write audio files:
  *
  *   libsndfile  WAV, AIFF and the other uncompressed formats   (mod-pcm)
  *   LAME        MP3 export                                     (mod-mp3)
@@ -15,11 +15,15 @@
  *   twolame     MP2 export                                     (mod-mp2)
  *   WavPack     WavPack import and export                      (mod-wavpack)
  *
+ * Files are read on demand and samples are streamed (stream.h): a recording of
+ * hours is never held whole in WebAssembly memory.
+ *
  * JS (see public/engine/codecs-worker.js):
  *
- *   Module.encode(format, options, [Float32Array...], sampleRate) -> [Uint8Array...]
- *   Module.decode(decoder, Uint8Array) -> { channels: [Float32Array...], sampleRate, info }
- *   Module.sndfileFormats() -> [{ format, name, extension, encodings: [{ format, name }] }]
+ *   new Module.Session(format, options, channels, sampleRate, frames): .write([Float32Array...]) per slice,
+ *       then .finish() -> [Uint8Array...]   (Module.encode does all at once)
+ *   Module.decode(decoder, Blob | Uint8Array) -> { channels: [Float32Array...], sampleRate, info }
+ *   Module.sndfileFormats(channels, rate) -> [{ format, name, extension, encodings: [{ format, name }] }]
  */
 
 #include <emscripten/bind.h>
@@ -48,45 +52,14 @@
 #include <twolame.h>
 #include <wavpack/wavpack.h>
 
+#include "stream.h"
+
 using emscripten::val;
-using Channels = std::vector<std::vector<float> >;
 using Bytes = std::vector<unsigned char>;
 
 namespace {
 
-// --- JS <-> C++ ---------------------------------------------------------------
-
-Channels ReadChannels(const val& array)
-{
-    Channels channels;
-    const auto n = array["length"].as<unsigned>();
-    for (unsigned c = 0; c < n; ++c) {
-        channels.push_back(emscripten::convertJSArrayToNumberVector<float>(array[c]));
-    }
-    if (channels.empty() || channels[0].empty()) {
-        throw std::runtime_error("There is no audio to export.");
-    }
-    return channels;
-}
-
-val ToFloat32Array(const std::vector<float>& data)
-{
-    auto copy = val::global("Float32Array").new_(data.size());
-    copy.call<void>("set", val(emscripten::typed_memory_view(data.size(), data.data())));
-    return copy;
-}
-
-val ToUint8Array(const Bytes& data)
-{
-    auto copy = val::global("Uint8Array").new_(data.size());
-    copy.call<void>("set", val(emscripten::typed_memory_view(data.size(), data.data())));
-    return copy;
-}
-
-Bytes ReadBytes(const val& array)
-{
-    return emscripten::convertJSArrayToNumberVector<unsigned char>(array);
-}
+constexpr size_t kBlock = 8192;
 
 double Num(const val& options, const char* key, double fallback)
 {
@@ -122,78 +95,31 @@ std::string Str(const val& options, const char* key, const std::string& fallback
     return fallback;
 }
 
-size_t Frames(const Channels& ch) { return ch[0].size(); }
-
 float Clip(float s) { return std::min(1.f, std::max(-1.f, s)); }
 
-/** Interleaved samples, clipped. */
-std::vector<float> Interleave(const Channels& ch)
+val ToUint8Array(const Bytes& data)
 {
-    const size_t n = Frames(ch), nc = ch.size();
-    std::vector<float> out(n * nc);
-    for (size_t i = 0; i < n; ++i) {
-        for (size_t c = 0; c < nc; ++c) {
-            out[i * nc + c] = Clip(ch[c][i]);
-        }
-    }
-    return out;
+    auto copy = val::global("Uint8Array").new_(data.size());
+    copy.call<void>("set", val(emscripten::typed_memory_view(data.size(), data.data())));
+    return copy;
 }
 
-Channels Deinterleave(const std::vector<float>& data, size_t nc)
+val Decoded(Output& out, double rate, const std::string& info)
 {
-    const size_t n = nc ? data.size() / nc : 0;
-    Channels ch(nc, std::vector<float>(n));
-    for (size_t i = 0; i < n; ++i) {
-        for (size_t c = 0; c < nc; ++c) {
-            ch[c][i] = data[i * nc + c];
-        }
-    }
-    return ch;
-}
-
-val Decoded(const Channels& ch, double rate, const std::string& info)
-{
-    if (ch.empty() || ch[0].empty()) {
+    if (out.frames() == 0) {
         throw std::runtime_error("The file holds no audio.");
     }
-    auto channels = val::array();
-    for (const auto& c : ch) {
-        channels.call<void>("push", ToFloat32Array(c));
-    }
     auto result = val::object();
-    result.set("channels", channels);
+    result.set("channels", out.Finish());
     result.set("sampleRate", rate);
     result.set("info", info);
     return result;
 }
 
-/** Triangular dither of one step of `bits` bits, as Audacity's default for export. */
-void Dither(Channels& ch, int bits)
-{
-    std::mt19937 rng(12345);
-    std::uniform_real_distribution<float> uni(0.f, 1.f);
-    const float lsb = 1.f / float(1 << (bits - 1));
-    for (auto& c : ch) {
-        for (auto& s : c) {
-            s += (uni(rng) - uni(rng)) * lsb;
-        }
-    }
-}
-
-// --- Memory files -------------------------------------------------------------
-
-/** A file in memory, read and written with a position, for the callbacks of the libraries. */
+/** A file written in memory (the encoders seek back to fix their headers). */
 struct MemFile {
     Bytes data;
     size_t pos = 0;
-
-    size_t Read(void* dst, size_t n)
-    {
-        n = std::min(n, data.size() - std::min(pos, data.size()));
-        std::memcpy(dst, data.data() + pos, n);
-        pos += n;
-        return n;
-    }
 
     size_t Write(const void* src, size_t n)
     {
@@ -205,47 +131,60 @@ struct MemFile {
         return n;
     }
 
+    size_t Read(void* dst, size_t n)
+    {
+        n = std::min(n, data.size() - std::min(pos, data.size()));
+        std::memcpy(dst, data.data() + pos, n);
+        pos += n;
+        return n;
+    }
+
     bool Seek(long long offset, int whence)
     {
         long long base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? (long long)pos : (long long)data.size();
-        long long p = base + offset;
-        if (p < 0) {
+        if (base + offset < 0) {
             return false;
         }
-        pos = size_t(p);
+        pos = size_t(base + offset);
         return true;
     }
 };
 
 // --- libsndfile (mod-pcm) -----------------------------------------------------
 
-sf_count_t SfLength(void* f) { return ((MemFile*)f)->data.size(); }
-sf_count_t SfSeek(sf_count_t offset, int whence, void* f)
+template<class F>
+SF_VIRTUAL_IO SfIo()
 {
-    ((MemFile*)f)->Seek(offset, whence);
-    return ((MemFile*)f)->pos;
+    return {
+        [](void* f) -> sf_count_t {
+            if constexpr (std::is_same_v<F, Source>) {
+                return ((F*)f)->size();
+            } else {
+                return ((F*)f)->data.size();
+            }
+        },
+        [](sf_count_t offset, int whence, void* f) -> sf_count_t {
+            ((F*)f)->Seek(offset, whence);
+            return ((F*)f)->pos;
+        },
+        [](void* ptr, sf_count_t count, void* f) -> sf_count_t { return ((F*)f)->Read(ptr, count); },
+        [](const void* ptr, sf_count_t count, void* f) -> sf_count_t {
+            if constexpr (std::is_same_v<F, Source>) {
+                return 0;
+            } else {
+                return ((F*)f)->Write(ptr, count);
+            }
+        },
+        [](void* f) -> sf_count_t { return ((F*)f)->pos; },
+    };
 }
 
-sf_count_t SfRead(void* ptr, sf_count_t count, void* f) { return ((MemFile*)f)->Read(ptr, count); }
-sf_count_t SfWrite(const void* ptr, sf_count_t count, void* f) { return ((MemFile*)f)->Write(ptr, count); }
-sf_count_t SfTell(void* f) { return ((MemFile*)f)->pos; }
-
-SF_VIRTUAL_IO kSfIo { SfLength, SfSeek, SfRead, SfWrite, SfTell };
-
-std::string SfFormatName(int format, int command)
+std::string SfFormatName(int format)
 {
     SF_FORMAT_INFO info {};
     info.format = format;
-    sf_command(nullptr, command, &info, sizeof(info));
-    return info.name ? info.name : "";
-}
-
-std::string SfExtension(int format)
-{
-    SF_FORMAT_INFO info {};
-    info.format = format & SF_FORMAT_TYPEMASK;
     sf_command(nullptr, SFC_GET_FORMAT_INFO, &info, sizeof(info));
-    return info.extension ? info.extension : "";
+    return info.name ? info.name : "";
 }
 
 /** As FileFormats.cpp: every major format of libsndfile, with its encodings for `channels`. */
@@ -288,133 +227,35 @@ val SndfileFormats(int channels, int rate)
     return result;
 }
 
-Bytes EncodeSndfile(const Channels& input, double rate, int format)
-{
-    Channels ch = input;
-    const int sub = format & SF_FORMAT_SUBMASK;
-    if (sub == SF_FORMAT_PCM_16 || sub == SF_FORMAT_PCM_S8 || sub == SF_FORMAT_PCM_U8) {
-        Dither(ch, sub == SF_FORMAT_PCM_16 ? 16 : 8);
-    }
-    SF_INFO info {};
-    info.channels = int(ch.size());
-    info.samplerate = int(std::lround(rate));
-    info.format = format;
-    if (!sf_format_check(&info)) {
-        throw std::runtime_error("This combination of format, encoding, channels and rate is not possible.");
-    }
-    MemFile file;
-    SNDFILE* sf = sf_open_virtual(&kSfIo, SFM_WRITE, &info, &file);
-    if (!sf) {
-        throw std::runtime_error(std::string("libsndfile: ") + sf_strerror(nullptr));
-    }
-    sf_command(sf, SFC_SET_CLIPPING, nullptr, SF_TRUE);
-    sf_command(sf, SFC_SET_NORM_FLOAT, nullptr, SF_TRUE);
-    const auto interleaved = Interleave(ch);
-    const sf_count_t written = sf_writef_float(sf, interleaved.data(), Frames(ch));
-    const std::string error = sf_strerror(sf);
-    sf_close(sf);
-    if (written != sf_count_t(Frames(ch))) {
-        throw std::runtime_error("libsndfile: " + error);
-    }
-    return file.data;
-}
 
-val DecodeSndfile(const Bytes& bytes)
+val DecodeSndfile(Source& src)
 {
-    MemFile file { bytes };
     SF_INFO info {};
-    SNDFILE* sf = sf_open_virtual(&kSfIo, SFM_READ, &info, &file);
+    auto io = SfIo<Source>();
+    SNDFILE* sf = sf_open_virtual(&io, SFM_READ, &info, &src);
     if (!sf) {
         throw std::runtime_error(std::string("libsndfile: ") + sf_strerror(nullptr));
     }
     sf_command(sf, SFC_SET_SCALE_INT_FLOAT_WRITE, nullptr, SF_TRUE);
-    std::vector<float> data;
-    std::vector<float> block(size_t(4096) * info.channels);
+    const bool known = info.frames > 0 && info.frames < (sf_count_t(1) << 40);
+    Output out(info.channels, known ? info.frames : 0);
+    std::vector<float> block(kBlock * info.channels);
     for (;;) {
-        sf_count_t n = sf_readf_float(sf, block.data(), 4096);
+        sf_count_t n = sf_readf_float(sf, block.data(), kBlock);
         if (n <= 0) {
             break;
         }
-        data.insert(data.end(), block.begin(), block.begin() + n * info.channels);
+        out.WriteInterleaved(block.data(), size_t(n));
     }
     sf_close(sf);
-    const std::string desc = SfFormatName(info.format & SF_FORMAT_TYPEMASK, SFC_GET_FORMAT_INFO) + ", "
-                             + SfFormatName(info.format & SF_FORMAT_SUBMASK, SFC_GET_FORMAT_INFO);
-    return Decoded(Deinterleave(data, info.channels), info.samplerate, desc);
+    return Decoded(out, info.samplerate,
+                   SfFormatName(info.format & SF_FORMAT_TYPEMASK) + ", " + SfFormatName(info.format & SF_FORMAT_SUBMASK));
 }
 
-// --- MP3: LAME (mod-mp3) --------------------------------------------------------
-
-// ExportMP3.cpp: PRESET_* and the presets of LAME they map to.
-Bytes EncodeMp3(const Channels& ch, double rate, const val& o)
-{
-    if (ch.size() > 2) {
-        throw std::runtime_error("MP3 holds at most two channels.");
-    }
-    const std::string mode = Str(o, "mode", "SET");
-    lame_global_flags* gf = lame_init();
-    if (!gf) {
-        throw std::runtime_error("LAME could not start.");
-    }
-    lame_set_error_protection(gf, 0);
-    lame_set_num_channels(gf, int(ch.size()));
-    lame_set_in_samplerate(gf, int(std::lround(rate)));
-    lame_set_out_samplerate(gf, int(std::lround(rate)));
-    lame_set_disable_reservoir(gf, 0);
-    lame_set_bWriteVbrTag(gf, 1);
-    if (mode == "SET") {
-        const int q = int(Num(o, "quality", 2));
-        const int preset = q == 0 ? INSANE : q == 1 ? EXTREME_FAST : q == 2 ? STANDARD_FAST : 1007 /* MEDIUM_FAST */;
-        lame_set_preset(gf, preset);
-    } else if (mode == "VBR") {
-        lame_set_VBR(gf, vbr_mtrh);
-        lame_set_VBR_q(gf, int(Num(o, "quality", 2)));
-    } else if (mode == "ABR") {
-        lame_set_preset(gf, int(Num(o, "bitrate", 192)));
-    } else {
-        lame_set_VBR(gf, vbr_off);
-        lame_set_brate(gf, int(Num(o, "bitrate", 192)));
-    }
-    lame_set_mode(gf, ch.size() == 1 ? MPEG_mode(MONO) : MPEG_mode(JOINT_STEREO));
-    if (lame_init_params(gf) < 0) {
-        lame_close(gf);
-        throw std::runtime_error("LAME does not accept these settings (rate or bit rate).");
-    }
-    Bytes out;
-    const size_t n = Frames(ch);
-    constexpr size_t chunk = 8192;
-    std::vector<unsigned char> buffer(chunk * 5 / 4 + 7200);
-    std::vector<float> left(chunk), right(chunk);
-    for (size_t pos = 0; pos < n; pos += chunk) {
-        const size_t len = std::min(chunk, n - pos);
-        for (size_t i = 0; i < len; ++i) {
-            left[i] = Clip(ch[0][pos + i]);
-            right[i] = Clip(ch[ch.size() > 1 ? 1 : 0][pos + i]);
-        }
-        const int bytes = lame_encode_buffer_ieee_float(gf, left.data(), right.data(), int(len), buffer.data(), int(buffer.size()));
-        if (bytes < 0) {
-            lame_close(gf);
-            throw std::runtime_error("LAME failed to encode.");
-        }
-        out.insert(out.end(), buffer.begin(), buffer.begin() + bytes);
-    }
-    const int bytes = lame_encode_flush(gf, buffer.data(), int(buffer.size()));
-    if (bytes > 0) {
-        out.insert(out.end(), buffer.begin(), buffer.begin() + bytes);
-    }
-    // The Xing/LAME tag, with the length and seek table, over the first frame.
-    unsigned char tag[2880];
-    const size_t tagLen = lame_get_lametag_frame(gf, tag, sizeof(tag));
-    if (tagLen > 0 && tagLen <= out.size()) {
-        std::memcpy(out.data(), tag, tagLen);
-    }
-    lame_close(gf);
-    return out;
-}
 
 // --- MP3, MP2, MP1: mpg123 (mod-mpg123) -------------------------------------------
 
-val DecodeMpg123(const Bytes& bytes)
+val DecodeMpg123(Source& src)
 {
     mpg123_init();
     int err = 0;
@@ -422,6 +263,7 @@ val DecodeMpg123(const Bytes& bytes)
     if (!h) {
         throw std::runtime_error("mpg123 could not start.");
     }
+    std::unique_ptr<mpg123_handle, void (*)(mpg123_handle*)> guard(h, mpg123_delete);
     mpg123_param(h, MPG123_FLAGS, MPG123_GAPLESS | MPG123_FORCE_FLOAT, 0.0);
     mpg123_format_none(h);
     const long* rates = nullptr;
@@ -430,33 +272,46 @@ val DecodeMpg123(const Bytes& bytes)
     for (size_t i = 0; i < nrates; ++i) {
         mpg123_format(h, rates[i], MPG123_MONO | MPG123_STEREO, MPG123_ENC_FLOAT_32);
     }
-    if (mpg123_open_feed(h) != MPG123_OK || mpg123_feed(h, bytes.data(), bytes.size()) != MPG123_OK) {
-        mpg123_delete(h);
+    if (mpg123_open_feed(h) != MPG123_OK) {
         throw std::runtime_error("mpg123 could not read the file.");
     }
     long rate = 0;
     int channels = 0, encoding = 0;
-    std::vector<float> data;
-    std::vector<unsigned char> buffer(1 << 16);
+    std::unique_ptr<Output> out;
+    std::vector<unsigned char> input(1 << 16), buffer(1 << 16);
+    bool eof = false;
     for (;;) {
         size_t done = 0;
         int r = mpg123_read(h, buffer.data(), buffer.size(), &done);
         if (r == MPG123_NEW_FORMAT) {
             mpg123_getformat(h, &rate, &channels, &encoding);
+            if (!out) {
+                out = std::make_unique<Output>(channels, 0);
+            }
             continue;
         }
-        if (done) {
-            const float* f = reinterpret_cast<const float*>(buffer.data());
-            data.insert(data.end(), f, f + done / sizeof(float));
+        if (done && out) {
+            out->WriteInterleaved(reinterpret_cast<const float*>(buffer.data()), done / sizeof(float) / out->channels());
         }
-        if (r == MPG123_NEED_MORE || r == MPG123_DONE) {
+        if (r == MPG123_NEED_MORE) {
+            if (eof) {
+                break;
+            }
+            // The file, fed a piece at a time.
+            const size_t n = src.Read(input.data(), input.size());
+            if (n == 0) {
+                eof = true;
+                continue;
+            }
+            mpg123_feed(h, input.data(), n);
+            continue;
+        }
+        if (r == MPG123_DONE) {
             break;
         }
         if (r != MPG123_OK) {
-            std::string message = mpg123_strerror(h);
-            mpg123_delete(h);
-            if (data.empty()) {
-                throw std::runtime_error("mpg123: " + message);
+            if (!out || out->frames() == 0) {
+                throw std::runtime_error(std::string("mpg123: ") + mpg123_strerror(h));
             }
             break;
         }
@@ -467,110 +322,32 @@ val DecodeMpg123(const Bytes& bytes)
         desc = "MPEG-" + std::string(fi.version == MPG123_1_0 ? "1" : fi.version == MPG123_2_0 ? "2" : "2.5")
                + " Layer " + std::to_string(fi.layer);
     }
-    mpg123_delete(h);
-    if (!channels) {
+    if (!out) {
         throw std::runtime_error("mpg123 found no MPEG audio in the file.");
     }
-    return Decoded(Deinterleave(data, channels), rate, desc);
+    return Decoded(*out, rate, desc);
 }
 
 // --- Ogg Vorbis (mod-ogg) ---------------------------------------------------------
 
-Bytes EncodeVorbis(const Channels& ch, double rate, const val& o)
+
+val DecodeVorbis(Source& src)
 {
-    const float quality = float(Num(o, "quality", 6)) / 10.f;
-    vorbis_info info;
-    vorbis_info_init(&info);
-    if (vorbis_encode_init_vbr(&info, int(ch.size()), int(rate + 0.5), quality)) {
-        vorbis_info_clear(&info);
-        throw std::runtime_error("Unable to export - rate or quality problem");
-    }
-    vorbis_comment comment;
-    vorbis_comment_init(&comment);
-    vorbis_comment_add_tag(&comment, "ENCODER", "Audacity Web");
-    vorbis_dsp_state dsp;
-    vorbis_block block;
-    vorbis_analysis_init(&dsp, &info);
-    vorbis_block_init(&dsp, &block);
-    ogg_stream_state stream;
-    ogg_stream_init(&stream, int(std::time(nullptr)));
-
-    Bytes out;
-    ogg_page page;
-    auto writePage = [&](const ogg_page& p) {
-        out.insert(out.end(), p.header, p.header + p.header_len);
-        out.insert(out.end(), p.body, p.body + p.body_len);
-    };
-    ogg_packet header, headerComment, headerCode;
-    vorbis_analysis_headerout(&dsp, &comment, &header, &headerComment, &headerCode);
-    ogg_stream_packetin(&stream, &header);
-    ogg_stream_packetin(&stream, &headerComment);
-    ogg_stream_packetin(&stream, &headerCode);
-    while (ogg_stream_flush(&stream, &page)) {
-        writePage(page);
-    }
-
-    const size_t n = Frames(ch);
-    constexpr size_t chunk = 4096;
-    bool eos = false;
-    for (size_t pos = 0; !eos;) {
-        const size_t len = std::min(chunk, n - pos);
-        if (len == 0) {
-            vorbis_analysis_wrote(&dsp, 0);
-        } else {
-            float** buffer = vorbis_analysis_buffer(&dsp, int(len));
-            for (size_t c = 0; c < ch.size(); ++c) {
-                for (size_t i = 0; i < len; ++i) {
-                    buffer[c][i] = Clip(ch[c][pos + i]);
-                }
-            }
-            vorbis_analysis_wrote(&dsp, int(len));
-            pos += len;
-        }
-        while (vorbis_analysis_blockout(&dsp, &block) == 1) {
-            vorbis_analysis(&block, nullptr);
-            vorbis_bitrate_addblock(&block);
-            ogg_packet packet;
-            while (vorbis_bitrate_flushpacket(&dsp, &packet)) {
-                ogg_stream_packetin(&stream, &packet);
-                while (!eos && ogg_stream_pageout(&stream, &page)) {
-                    writePage(page);
-                    eos = ogg_page_eos(&page);
-                }
-            }
-        }
-        if (len == 0) {
-            while (!eos && ogg_stream_flush(&stream, &page)) {
-                writePage(page);
-                eos = ogg_page_eos(&page);
-            }
-            eos = true;
-        }
-    }
-    ogg_stream_clear(&stream);
-    vorbis_block_clear(&block);
-    vorbis_dsp_clear(&dsp);
-    vorbis_comment_clear(&comment);
-    vorbis_info_clear(&info);
-    return out;
-}
-
-size_t OvRead(void* ptr, size_t size, size_t n, void* f) { return ((MemFile*)f)->Read(ptr, size * n) / (size ? size : 1); }
-int OvSeek(void* f, ogg_int64_t offset, int whence) { return ((MemFile*)f)->Seek(offset, whence) ? 0 : -1; }
-long OvTell(void* f) { return long(((MemFile*)f)->pos); }
-
-val DecodeVorbis(const Bytes& bytes)
-{
-    MemFile file { bytes };
     OggVorbis_File vf;
-    ov_callbacks callbacks { OvRead, OvSeek, nullptr, OvTell };
-    if (ov_open_callbacks(&file, &vf, nullptr, 0, callbacks) < 0) {
+    ov_callbacks callbacks {
+        [](void* ptr, size_t size, size_t n, void* f) -> size_t { return ((Source*)f)->Read(ptr, size * n) / (size ? size : 1); },
+        [](void* f, ogg_int64_t offset, int whence) -> int { return ((Source*)f)->Seek(offset, whence) ? 0 : -1; },
+        nullptr,
+        [](void* f) -> long { return long(((Source*)f)->pos); },
+    };
+    if (ov_open_callbacks(&src, &vf, nullptr, 0, callbacks) < 0) {
         throw std::runtime_error("This is not an Ogg Vorbis file.");
     }
     const vorbis_info* info = ov_info(&vf, -1);
     const int nc = info->channels;
     const double rate = info->rate;
-    Channels ch(nc);
+    const ogg_int64_t total = ov_pcm_total(&vf, -1);
+    Output out(nc, total > 0 ? total : 0);
     int section = 0;
     for (;;) {
         float** pcm = nullptr;
@@ -578,18 +355,436 @@ val DecodeVorbis(const Bytes& bytes)
         if (n <= 0) {
             break;
         }
-        const vorbis_info* vi = ov_info(&vf, section);
-        for (int c = 0; c < nc && c < vi->channels; ++c) {
-            ch[c].insert(ch[c].end(), pcm[c], pcm[c] + n);
+        const int have = ov_info(&vf, section)->channels;
+        for (long i = 0; i < n; ++i) {
+            for (int c = 0; c < nc; ++c) {
+                *out.Slot(c) = c < have ? pcm[c][i] : 0.f;
+            }
+            out.Advance();
         }
     }
     ov_clear(&vf);
-    return Decoded(ch, rate, "Ogg Vorbis");
+    return Decoded(out, rate, "Ogg Vorbis");
 }
 
 // --- FLAC (mod-flac) ----------------------------------------------------------------
 
-// ExportFLAC.cpp: the levels of the flac command line.
+
+
+struct FlacDecoding {
+    Source& src;
+    std::unique_ptr<Output> out;
+    FLAC__uint64 total = 0;
+    double rate = 0;
+    unsigned bits = 16;
+};
+
+val DecodeFlac(Source& src, bool ogg)
+{
+    FlacDecoding dec { src };
+    auto read = [](const FLAC__StreamDecoder*, FLAC__byte buffer[], size_t* bytes, void* d) {
+        *bytes = ((FlacDecoding*)d)->src.Read(buffer, *bytes);
+        return *bytes ? FLAC__STREAM_DECODER_READ_STATUS_CONTINUE : FLAC__STREAM_DECODER_READ_STATUS_END_OF_STREAM;
+    };
+    auto seek = [](const FLAC__StreamDecoder*, FLAC__uint64 offset, void* d) {
+        return ((FlacDecoding*)d)->src.Seek(offset, SEEK_SET) ? FLAC__STREAM_DECODER_SEEK_STATUS_OK : FLAC__STREAM_DECODER_SEEK_STATUS_ERROR;
+    };
+    auto tell = [](const FLAC__StreamDecoder*, FLAC__uint64* offset, void* d) {
+        *offset = ((FlacDecoding*)d)->src.pos;
+        return FLAC__STREAM_DECODER_TELL_STATUS_OK;
+    };
+    auto length = [](const FLAC__StreamDecoder*, FLAC__uint64* len, void* d) {
+        *len = ((FlacDecoding*)d)->src.size();
+        return FLAC__STREAM_DECODER_LENGTH_STATUS_OK;
+    };
+    auto eof = [](const FLAC__StreamDecoder*, void* d) -> FLAC__bool {
+        auto& s = ((FlacDecoding*)d)->src;
+        return s.pos >= s.size();
+    };
+    auto write = [](const FLAC__StreamDecoder*, const FLAC__Frame* frame, const FLAC__int32* const buffer[], void* d) {
+        auto& dec = *(FlacDecoding*)d;
+        const unsigned nc = frame->header.channels;
+        if (!dec.out) {
+            dec.out = std::make_unique<Output>(int(nc), int64_t(dec.total));
+        }
+        const int outChannels = dec.out->channels();
+        const float scale = 1.f / float(1u << (frame->header.bits_per_sample - 1));
+        for (unsigned i = 0; i < frame->header.blocksize; ++i) {
+            for (int c = 0; c < outChannels; ++c) {
+                *dec.out->Slot(c) = unsigned(c) < nc ? buffer[c][i] * scale : 0.f;
+            }
+            dec.out->Advance();
+        }
+        dec.rate = frame->header.sample_rate;
+        dec.bits = frame->header.bits_per_sample;
+        return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+    };
+    auto metadata = [](const FLAC__StreamDecoder*, const FLAC__StreamMetadata* m, void* d) {
+        if (m->type == FLAC__METADATA_TYPE_STREAMINFO) {
+            ((FlacDecoding*)d)->total = m->data.stream_info.total_samples;
+        }
+    };
+    auto error = [](const FLAC__StreamDecoder*, FLAC__StreamDecoderErrorStatus, void*) {};
+    FLAC__StreamDecoder* d = FLAC__stream_decoder_new();
+    auto init = ogg ? FLAC__stream_decoder_init_ogg_stream : FLAC__stream_decoder_init_stream;
+    if (init(d, read, seek, tell, length, eof, write, metadata, error, &dec) != FLAC__STREAM_DECODER_INIT_STATUS_OK) {
+        FLAC__stream_decoder_delete(d);
+        throw std::runtime_error("libFLAC could not start.");
+    }
+    FLAC__stream_decoder_process_until_end_of_stream(d);
+    FLAC__stream_decoder_delete(d);
+    if (!dec.out) {
+        throw std::runtime_error("libFLAC found no audio in the file.");
+    }
+    return Decoded(*dec.out, dec.rate, std::string(ogg ? "Ogg FLAC" : "FLAC") + ", " + std::to_string(dec.bits) + "-bit");
+}
+
+// --- Opus (mod-opus) -----------------------------------------------------------------
+
+
+val DecodeOpus(Source& src)
+{
+    OpusFileCallbacks callbacks {
+        [](void* f, unsigned char* ptr, int n) -> int { return int(((Source*)f)->Read(ptr, size_t(n))); },
+        [](void* f, opus_int64 offset, int whence) -> int { return ((Source*)f)->Seek(offset, whence) ? 0 : -1; },
+        [](void* f) -> opus_int64 { return ((Source*)f)->pos; },
+        nullptr,
+    };
+    int error = 0;
+    OggOpusFile* of = op_open_callbacks(&src, &callbacks, nullptr, 0, &error);
+    if (!of) {
+        throw std::runtime_error("This is not an Ogg Opus file.");
+    }
+    const int nc = op_channel_count(of, -1);
+    const ogg_int64_t total = op_pcm_total(of, -1);
+    Output out(nc, total > 0 ? total : 0);
+    std::vector<float> buffer(size_t(5760) * std::max(nc, 2) * 2);
+    for (;;) {
+        int n = op_read_float(of, buffer.data(), int(buffer.size()), nullptr);
+        if (n <= 0) {
+            break;
+        }
+        out.WriteInterleaved(buffer.data(), size_t(n));
+    }
+    op_free(of);
+    // Opus decodes at 48 kHz, whatever the rate of the input was.
+    return Decoded(out, 48000, "Ogg Opus");
+}
+
+
+// --- WavPack (mod-wavpack) ---------------------------------------------------------------
+
+
+val DecodeWavPack(Source& src)
+{
+    WavpackStreamReader64 reader {
+        [](void* f, void* data, int32_t bcount) -> int32_t { return int32_t(((Source*)f)->Read(data, bcount)); },
+        nullptr,
+        [](void* f) -> int64_t { return ((Source*)f)->pos; },
+        [](void* f, int64_t pos) -> int { return ((Source*)f)->Seek(pos, SEEK_SET) ? 0 : -1; },
+        [](void* f, int64_t delta, int mode) -> int { return ((Source*)f)->Seek(delta, mode) ? 0 : -1; },
+        // The source can read again what was read: pushing a byte back is stepping back.
+        [](void* f, int c) -> int {
+            auto& s = *(Source*)f;
+            if (s.pos == 0) {
+                return EOF;
+            }
+            --s.pos;
+            return c;
+        },
+        [](void* f) -> int64_t { return ((Source*)f)->size(); },
+        [](void*) -> int { return 1; },
+        [](void*) -> int { return 0; },
+        [](void*) -> int { return 0; },
+    };
+    char error[80] = {};
+    WavpackContext* wpc = WavpackOpenFileInputEx64(&reader, &src, nullptr, error, OPEN_NORMALIZE, 0);
+    if (!wpc) {
+        throw std::runtime_error(std::string("WavPack: ") + error);
+    }
+    const int nc = WavpackGetNumChannels(wpc);
+    const int bytesPerSample = WavpackGetBytesPerSample(wpc);
+    const bool isFloat = WavpackGetMode(wpc) & MODE_FLOAT;
+    const double rate = WavpackGetSampleRate(wpc);
+    const int64_t total = WavpackGetNumSamples64(wpc);
+    const float scale = 1.f / float(1u << (bytesPerSample * 8 - 1));
+    Output out(nc, total > 0 ? total : 0);
+    std::vector<int32_t> buffer(size_t(4096) * nc);
+    for (;;) {
+        uint32_t n = WavpackUnpackSamples(wpc, buffer.data(), 4096);
+        if (!n) {
+            break;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            for (int c = 0; c < nc; ++c) {
+                const int32_t v = buffer[size_t(i) * nc + c];
+                float s;
+                if (isFloat) {
+                    std::memcpy(&s, &v, 4);
+                } else {
+                    s = v * scale;
+                }
+                *out.Slot(c) = s;
+            }
+            out.Advance();
+        }
+    }
+    const std::string desc = "WavPack, " + std::string(isFloat ? "32-bit float" : std::to_string(WavpackGetBitsPerSample(wpc)) + "-bit");
+    WavpackCloseFile(wpc);
+    return Decoded(out, rate, desc);
+}
+
+// --- Encoders -------------------------------------------------------------------------
+//
+// Each is written to a block at a time (Session, below, feeds them): set up in its
+// constructor, Write for each block of planar samples, Finish for the file(s).
+
+using Planar = std::vector<std::vector<float> >;
+
+class Encoder
+{
+public:
+    virtual ~Encoder() = default;
+    virtual void Write(const Planar& ch, size_t n) = 0;
+    virtual std::vector<Bytes> Finish() = 0;
+    /** Triangular dither of one step of this many bits, as Audacity's default; 0 for none. */
+    int ditherBits = 0;
+};
+
+void Interleave(const Planar& ch, size_t n, std::vector<float>& out)
+{
+    const size_t nc = ch.size();
+    out.resize(n * nc);
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t c = 0; c < nc; ++c) {
+            out[i * nc + c] = ch[c][i];
+        }
+    }
+}
+
+// libsndfile (mod-pcm)
+class SndfileEncoder final : public Encoder
+{
+public:
+    SndfileEncoder(int nc, double rate, int format)
+    {
+        const int sub = format & SF_FORMAT_SUBMASK;
+        ditherBits = sub == SF_FORMAT_PCM_16 ? 16 : (sub == SF_FORMAT_PCM_S8 || sub == SF_FORMAT_PCM_U8) ? 8 : 0;
+        SF_INFO info {};
+        info.channels = nc;
+        info.samplerate = int(std::lround(rate));
+        info.format = format;
+        if (!sf_format_check(&info)) {
+            throw std::runtime_error("This combination of format, encoding, channels and rate is not possible.");
+        }
+        mSf = sf_open_virtual(&mIo, SFM_WRITE, &info, &mFile);
+        if (!mSf) {
+            throw std::runtime_error(std::string("libsndfile: ") + sf_strerror(nullptr));
+        }
+        sf_command(mSf, SFC_SET_CLIPPING, nullptr, SF_TRUE);
+        sf_command(mSf, SFC_SET_NORM_FLOAT, nullptr, SF_TRUE);
+    }
+
+    ~SndfileEncoder() override
+    {
+        if (mSf) {
+            sf_close(mSf);
+        }
+    }
+
+    void Write(const Planar& ch, size_t n) override
+    {
+        Interleave(ch, n, mInterleaved);
+        if (sf_writef_float(mSf, mInterleaved.data(), n) != sf_count_t(n)) {
+            throw std::runtime_error(std::string("libsndfile: ") + sf_strerror(mSf));
+        }
+    }
+
+    std::vector<Bytes> Finish() override
+    {
+        sf_close(mSf);
+        mSf = nullptr;
+        return { std::move(mFile.data) };
+    }
+
+private:
+    MemFile mFile;
+    SF_VIRTUAL_IO mIo = SfIo<MemFile>();
+    SNDFILE* mSf = nullptr;
+    std::vector<float> mInterleaved;
+};
+
+// LAME (mod-mp3): ExportMP3.cpp's modes, and the presets of LAME its PRESET_* map to.
+class Mp3Encoder final : public Encoder
+{
+public:
+    Mp3Encoder(int nc, double rate, const val& o)
+    {
+        if (nc > 2) {
+            throw std::runtime_error("MP3 holds at most two channels.");
+        }
+        const std::string mode = Str(o, "mode", "SET");
+        mGf = lame_init();
+        if (!mGf) {
+            throw std::runtime_error("LAME could not start.");
+        }
+        lame_set_error_protection(mGf, 0);
+        lame_set_num_channels(mGf, nc);
+        lame_set_in_samplerate(mGf, int(std::lround(rate)));
+        lame_set_out_samplerate(mGf, int(std::lround(rate)));
+        lame_set_disable_reservoir(mGf, 0);
+        lame_set_bWriteVbrTag(mGf, 1);
+        if (mode == "SET") {
+            const int q = int(Num(o, "quality", 2));
+            lame_set_preset(mGf, q == 0 ? INSANE : q == 1 ? EXTREME_FAST : q == 2 ? STANDARD_FAST : 1007 /* MEDIUM_FAST */);
+        } else if (mode == "VBR") {
+            lame_set_VBR(mGf, vbr_mtrh);
+            lame_set_VBR_q(mGf, int(Num(o, "quality", 2)));
+        } else if (mode == "ABR") {
+            lame_set_preset(mGf, int(Num(o, "bitrate", 192)));
+        } else {
+            lame_set_VBR(mGf, vbr_off);
+            lame_set_brate(mGf, int(Num(o, "bitrate", 192)));
+        }
+        lame_set_mode(mGf, nc == 1 ? MPEG_mode(MONO) : MPEG_mode(JOINT_STEREO));
+        if (lame_init_params(mGf) < 0) {
+            throw std::runtime_error("LAME does not accept these settings (rate or bit rate).");
+        }
+    }
+
+    ~Mp3Encoder() override { lame_close(mGf); }
+
+    void Write(const Planar& ch, size_t n) override
+    {
+        mBuffer.resize(n * 5 / 4 + 7200);
+        const float* right = ch[ch.size() > 1 ? 1 : 0].data();
+        const int bytes = lame_encode_buffer_ieee_float(mGf, ch[0].data(), right, int(n), mBuffer.data(), int(mBuffer.size()));
+        if (bytes < 0) {
+            throw std::runtime_error("LAME failed to encode.");
+        }
+        mOut.insert(mOut.end(), mBuffer.begin(), mBuffer.begin() + bytes);
+    }
+
+    std::vector<Bytes> Finish() override
+    {
+        mBuffer.resize(7200);
+        const int bytes = lame_encode_flush(mGf, mBuffer.data(), int(mBuffer.size()));
+        if (bytes > 0) {
+            mOut.insert(mOut.end(), mBuffer.begin(), mBuffer.begin() + bytes);
+        }
+        // The Xing/LAME tag, with the length and seek table, over the first frame.
+        unsigned char tag[2880];
+        const size_t tagLen = lame_get_lametag_frame(mGf, tag, sizeof(tag));
+        if (tagLen > 0 && tagLen <= mOut.size()) {
+            std::memcpy(mOut.data(), tag, tagLen);
+        }
+        return { std::move(mOut) };
+    }
+
+private:
+    lame_global_flags* mGf = nullptr;
+    Bytes mOut;
+    std::vector<unsigned char> mBuffer;
+};
+
+// libvorbis (mod-ogg): quality 0-10.
+class VorbisEncoder final : public Encoder
+{
+public:
+    VorbisEncoder(int nc, double rate, const val& o)
+        : mChannels(nc)
+    {
+        vorbis_info_init(&mInfo);
+        if (vorbis_encode_init_vbr(&mInfo, nc, int(rate + 0.5), float(Num(o, "quality", 6)) / 10.f)) {
+            vorbis_info_clear(&mInfo);
+            throw std::runtime_error("Unable to export - rate or quality problem");
+        }
+        mReady = true;
+        vorbis_comment_init(&mComment);
+        vorbis_comment_add_tag(&mComment, "ENCODER", "Audacity Web");
+        vorbis_analysis_init(&mDsp, &mInfo);
+        vorbis_block_init(&mDsp, &mBlock);
+        ogg_stream_init(&mStream, int(std::time(nullptr)));
+        ogg_packet header, headerComment, headerCode;
+        vorbis_analysis_headerout(&mDsp, &mComment, &header, &headerComment, &headerCode);
+        ogg_stream_packetin(&mStream, &header);
+        ogg_stream_packetin(&mStream, &headerComment);
+        ogg_stream_packetin(&mStream, &headerCode);
+        ogg_page page;
+        while (ogg_stream_flush(&mStream, &page)) {
+            WritePage(page);
+        }
+    }
+
+    ~VorbisEncoder() override
+    {
+        if (mReady) {
+            ogg_stream_clear(&mStream);
+            vorbis_block_clear(&mBlock);
+            vorbis_dsp_clear(&mDsp);
+            vorbis_comment_clear(&mComment);
+            vorbis_info_clear(&mInfo);
+        }
+    }
+
+    void Write(const Planar& ch, size_t n) override
+    {
+        float** buffer = vorbis_analysis_buffer(&mDsp, int(n));
+        for (int c = 0; c < mChannels; ++c) {
+            std::memcpy(buffer[c], ch[c].data(), n * sizeof(float));
+        }
+        vorbis_analysis_wrote(&mDsp, int(n));
+        Drain();
+    }
+
+    std::vector<Bytes> Finish() override
+    {
+        vorbis_analysis_wrote(&mDsp, 0);
+        Drain();
+        ogg_page page;
+        while (!mEos && ogg_stream_flush(&mStream, &page)) {
+            WritePage(page);
+            mEos = ogg_page_eos(&page);
+        }
+        return { std::move(mOut) };
+    }
+
+private:
+    void WritePage(const ogg_page& p)
+    {
+        mOut.insert(mOut.end(), p.header, p.header + p.header_len);
+        mOut.insert(mOut.end(), p.body, p.body + p.body_len);
+    }
+
+    void Drain()
+    {
+        while (vorbis_analysis_blockout(&mDsp, &mBlock) == 1) {
+            vorbis_analysis(&mBlock, nullptr);
+            vorbis_bitrate_addblock(&mBlock);
+            ogg_packet packet;
+            while (vorbis_bitrate_flushpacket(&mDsp, &packet)) {
+                ogg_stream_packetin(&mStream, &packet);
+                ogg_page page;
+                while (!mEos && ogg_stream_pageout(&mStream, &page)) {
+                    WritePage(page);
+                    mEos = ogg_page_eos(&page);
+                }
+            }
+        }
+    }
+
+    int mChannels;
+    bool mReady = false;
+    bool mEos = false;
+    vorbis_info mInfo;
+    vorbis_comment mComment;
+    vorbis_dsp_state mDsp;
+    vorbis_block mBlock;
+    ogg_stream_state mStream;
+    Bytes mOut;
+};
+
+// libFLAC (mod-flac): 16 or 24 bit, and ExportFLAC.cpp's levels (those of the flac command line).
 struct FlacLevel {
     bool exhaustive, escape, midSide, looseMidSide;
     unsigned qlp, minPartition, maxPartition, riceDist, maxLpc;
@@ -606,454 +801,401 @@ const FlacLevel kFlacLevels[] = {
     { true, false, true, false, 0, 0, 6, 0, 12 },
 };
 
-FLAC__StreamEncoderWriteStatus FlacWrite(const FLAC__StreamEncoder*, const FLAC__byte buffer[], size_t bytes, uint32_t, uint32_t, void* f)
+class FlacEncoder final : public Encoder
 {
-    ((MemFile*)f)->Write(buffer, bytes);
-    return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
-}
-
-FLAC__StreamEncoderSeekStatus FlacSeek(const FLAC__StreamEncoder*, FLAC__uint64 offset, void* f)
-{
-    return ((MemFile*)f)->Seek(offset, SEEK_SET) ? FLAC__STREAM_ENCODER_SEEK_STATUS_OK : FLAC__STREAM_ENCODER_SEEK_STATUS_ERROR;
-}
-
-FLAC__StreamEncoderTellStatus FlacTell(const FLAC__StreamEncoder*, FLAC__uint64* offset, void* f)
-{
-    *offset = ((MemFile*)f)->pos;
-    return FLAC__STREAM_ENCODER_TELL_STATUS_OK;
-}
-
-Bytes EncodeFlac(const Channels& input, double rate, const val& o)
-{
-    const int bits = Str(o, "bitDepth", "16") == "24" ? 24 : 16;
-    int level = int(Num(o, "level", 5));
-    if (level < 0 || level > 8) {
-        level = 5;
+public:
+    FlacEncoder(int nc, double rate, size_t frames, const val& o)
+        : mChannels(nc)
+        , mBits(Str(o, "bitDepth", "16") == "24" ? 24 : 16)
+    {
+        int level = int(Num(o, "level", 5));
+        if (level < 0 || level > 8) {
+            level = 5;
+        }
+        ditherBits = mBits == 16 ? 16 : 0;
+        const auto& L = kFlacLevels[level];
+        mEnc = FLAC__stream_encoder_new();
+        bool ok = FLAC__stream_encoder_set_channels(mEnc, unsigned(nc))
+                  && FLAC__stream_encoder_set_sample_rate(mEnc, unsigned(std::lround(rate)))
+                  && FLAC__stream_encoder_set_bits_per_sample(mEnc, mBits)
+                  && FLAC__stream_encoder_set_do_exhaustive_model_search(mEnc, L.exhaustive)
+                  && FLAC__stream_encoder_set_do_escape_coding(mEnc, L.escape)
+                  && FLAC__stream_encoder_set_do_mid_side_stereo(mEnc, nc == 2 && L.midSide)
+                  && FLAC__stream_encoder_set_loose_mid_side_stereo(mEnc, nc == 2 && L.looseMidSide)
+                  && FLAC__stream_encoder_set_qlp_coeff_precision(mEnc, L.qlp)
+                  && FLAC__stream_encoder_set_min_residual_partition_order(mEnc, L.minPartition)
+                  && FLAC__stream_encoder_set_max_residual_partition_order(mEnc, L.maxPartition)
+                  && FLAC__stream_encoder_set_rice_parameter_search_dist(mEnc, L.riceDist)
+                  && FLAC__stream_encoder_set_max_lpc_order(mEnc, L.maxLpc)
+                  && FLAC__stream_encoder_set_total_samples_estimate(mEnc, frames);
+        auto write = [](const FLAC__StreamEncoder*, const FLAC__byte buffer[], size_t bytes, uint32_t, uint32_t, void* f) {
+            ((MemFile*)f)->Write(buffer, bytes);
+            return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
+        };
+        auto seek = [](const FLAC__StreamEncoder*, FLAC__uint64 offset, void* f) {
+            return ((MemFile*)f)->Seek(offset, SEEK_SET) ? FLAC__STREAM_ENCODER_SEEK_STATUS_OK : FLAC__STREAM_ENCODER_SEEK_STATUS_ERROR;
+        };
+        auto tell = [](const FLAC__StreamEncoder*, FLAC__uint64* offset, void* f) {
+            *offset = ((MemFile*)f)->pos;
+            return FLAC__STREAM_ENCODER_TELL_STATUS_OK;
+        };
+        if (!ok || FLAC__stream_encoder_init_stream(mEnc, write, seek, tell, nullptr, &mFile) != FLAC__STREAM_ENCODER_INIT_STATUS_OK) {
+            throw std::runtime_error("FLAC does not accept these settings (rate or channels).");
+        }
     }
-    Channels ch = input;
-    if (bits == 16) {
-        Dither(ch, 16);
-    }
-    const auto& L = kFlacLevels[level];
-    FLAC__StreamEncoder* enc = FLAC__stream_encoder_new();
-    bool ok = FLAC__stream_encoder_set_channels(enc, unsigned(ch.size()))
-              && FLAC__stream_encoder_set_sample_rate(enc, unsigned(std::lround(rate)))
-              && FLAC__stream_encoder_set_bits_per_sample(enc, bits)
-              && FLAC__stream_encoder_set_do_exhaustive_model_search(enc, L.exhaustive)
-              && FLAC__stream_encoder_set_do_escape_coding(enc, L.escape)
-              && FLAC__stream_encoder_set_do_mid_side_stereo(enc, ch.size() == 2 && L.midSide)
-              && FLAC__stream_encoder_set_loose_mid_side_stereo(enc, ch.size() == 2 && L.looseMidSide)
-              && FLAC__stream_encoder_set_qlp_coeff_precision(enc, L.qlp)
-              && FLAC__stream_encoder_set_min_residual_partition_order(enc, L.minPartition)
-              && FLAC__stream_encoder_set_max_residual_partition_order(enc, L.maxPartition)
-              && FLAC__stream_encoder_set_rice_parameter_search_dist(enc, L.riceDist)
-              && FLAC__stream_encoder_set_max_lpc_order(enc, L.maxLpc)
-              && FLAC__stream_encoder_set_total_samples_estimate(enc, Frames(ch));
-    MemFile file;
-    if (!ok || FLAC__stream_encoder_init_stream(enc, FlacWrite, FlacSeek, FlacTell, nullptr, &file)
-        != FLAC__STREAM_ENCODER_INIT_STATUS_OK) {
-        FLAC__stream_encoder_delete(enc);
-        throw std::runtime_error("FLAC does not accept these settings (rate or channels).");
-    }
-    const size_t n = Frames(ch), nc = ch.size();
-    const double scale = bits == 16 ? 32767.0 : 8388607.0;
-    const FLAC__int32 lo = bits == 16 ? -32768 : -8388608, hi = bits == 16 ? 32767 : 8388607;
-    constexpr size_t chunk = 4096;
-    std::vector<FLAC__int32> buffer(chunk * nc);
-    for (size_t pos = 0; pos < n; pos += chunk) {
-        const size_t len = std::min(chunk, n - pos);
-        for (size_t i = 0; i < len; ++i) {
-            for (size_t c = 0; c < nc; ++c) {
-                buffer[i * nc + c] = std::clamp<FLAC__int32>(FLAC__int32(std::lround(ch[c][pos + i] * scale)), lo, hi);
+
+    ~FlacEncoder() override { FLAC__stream_encoder_delete(mEnc); }
+
+    void Write(const Planar& ch, size_t n) override
+    {
+        const double scale = mBits == 16 ? 32767.0 : 8388607.0;
+        const FLAC__int32 lo = mBits == 16 ? -32768 : -8388608, hi = mBits == 16 ? 32767 : 8388607;
+        mBuffer.resize(n * mChannels);
+        for (size_t i = 0; i < n; ++i) {
+            for (int c = 0; c < mChannels; ++c) {
+                mBuffer[i * mChannels + c] = std::clamp<FLAC__int32>(FLAC__int32(std::lround(ch[c][i] * scale)), lo, hi);
             }
         }
-        if (!FLAC__stream_encoder_process_interleaved(enc, buffer.data(), unsigned(len))) {
-            FLAC__stream_encoder_delete(enc);
+        if (!FLAC__stream_encoder_process_interleaved(mEnc, mBuffer.data(), unsigned(n))) {
             throw std::runtime_error("FLAC failed to encode.");
         }
     }
-    FLAC__stream_encoder_finish(enc);
-    FLAC__stream_encoder_delete(enc);
-    return file.data;
-}
 
-struct FlacDecoding {
-    MemFile file;
-    Channels ch;
-    double rate = 0;
-    unsigned bits = 16;
+    std::vector<Bytes> Finish() override
+    {
+        FLAC__stream_encoder_finish(mEnc);
+        return { std::move(mFile.data) };
+    }
+
+private:
+    int mChannels;
+    int mBits;
+    FLAC__StreamEncoder* mEnc = nullptr;
+    MemFile mFile;
+    std::vector<FLAC__int32> mBuffer;
 };
 
-FLAC__StreamDecoderReadStatus FlacDRead(const FLAC__StreamDecoder*, FLAC__byte buffer[], size_t* bytes, void* d)
+// libopus (mod-opus), with libopusenc: ExportOpus.cpp's bit rate, frame duration, VBR mode,
+// application and cutoff; complexity 10.
+class OpusEncoder final : public Encoder
 {
-    auto& f = ((FlacDecoding*)d)->file;
-    *bytes = f.Read(buffer, *bytes);
-    return *bytes ? FLAC__STREAM_DECODER_READ_STATUS_CONTINUE : FLAC__STREAM_DECODER_READ_STATUS_END_OF_STREAM;
-}
-
-FLAC__StreamDecoderSeekStatus FlacDSeek(const FLAC__StreamDecoder*, FLAC__uint64 offset, void* d)
-{
-    return ((FlacDecoding*)d)->file.Seek(offset, SEEK_SET) ? FLAC__STREAM_DECODER_SEEK_STATUS_OK : FLAC__STREAM_DECODER_SEEK_STATUS_ERROR;
-}
-
-FLAC__StreamDecoderTellStatus FlacDTell(const FLAC__StreamDecoder*, FLAC__uint64* offset, void* d)
-{
-    *offset = ((FlacDecoding*)d)->file.pos;
-    return FLAC__STREAM_DECODER_TELL_STATUS_OK;
-}
-
-FLAC__StreamDecoderLengthStatus FlacDLength(const FLAC__StreamDecoder*, FLAC__uint64* length, void* d)
-{
-    *length = ((FlacDecoding*)d)->file.data.size();
-    return FLAC__STREAM_DECODER_LENGTH_STATUS_OK;
-}
-
-FLAC__bool FlacDEof(const FLAC__StreamDecoder*, void* d)
-{
-    auto& f = ((FlacDecoding*)d)->file;
-    return f.pos >= f.data.size();
-}
-
-FLAC__StreamDecoderWriteStatus FlacDWrite(const FLAC__StreamDecoder*, const FLAC__Frame* frame, const FLAC__int32* const buffer[], void* d)
-{
-    auto& dec = *(FlacDecoding*)d;
-    const unsigned nc = frame->header.channels;
-    if (dec.ch.size() < nc) {
-        dec.ch.resize(nc);
+public:
+    OpusEncoder(int nc, double rate, const val& o)
+    {
+        OpusEncCallbacks callbacks {
+            [](void* f, const unsigned char* ptr, opus_int32 len) {
+                ((MemFile*)f)->Write(ptr, len);
+                return 0;
+            },
+            [](void*) { return 0; },
+        };
+        OggOpusComments* comments = ope_comments_create();
+        ope_comments_add(comments, "ENCODER", "Audacity Web");
+        int error = 0;
+        mEnc = ope_encoder_create_callbacks(&callbacks, &mFile, comments, opus_int32(std::lround(rate)), nc, nc <= 2 ? 0 : 1, &error);
+        ope_comments_destroy(comments);
+        if (!mEnc) {
+            throw std::runtime_error(std::string("Opus: ") + ope_strerror(error));
+        }
+        const int frame = int(Num(o, "frameDuration", 200)); // in tenths of ms, as Audacity
+        const int vbr = int(Num(o, "vbrMode", 1));           // 0 CBR, 1 VBR, 2 constrained VBR
+        const int frameSize = frame == 25 ? OPUS_FRAMESIZE_2_5_MS : frame == 50 ? OPUS_FRAMESIZE_5_MS
+                              : frame == 100 ? OPUS_FRAMESIZE_10_MS : frame == 400 ? OPUS_FRAMESIZE_40_MS
+                              : frame == 600 ? OPUS_FRAMESIZE_60_MS : OPUS_FRAMESIZE_20_MS;
+        ope_encoder_ctl(mEnc, OPUS_SET_APPLICATION(int(Num(o, "application", OPUS_APPLICATION_AUDIO))));
+        ope_encoder_ctl(mEnc, OPUS_SET_BITRATE(int(Num(o, "bitrate", OPUS_AUTO))));
+        ope_encoder_ctl(mEnc, OPUS_SET_COMPLEXITY(10));
+        ope_encoder_ctl(mEnc, OPUS_SET_BANDWIDTH(int(Num(o, "cutoff", OPUS_AUTO))));
+        ope_encoder_ctl(mEnc, OPUS_SET_VBR(vbr == 0 ? 0 : 1));
+        ope_encoder_ctl(mEnc, OPUS_SET_VBR_CONSTRAINT(vbr == 2 ? 1 : 0));
+        ope_encoder_ctl(mEnc, OPUS_SET_EXPERT_FRAME_DURATION(frameSize));
     }
-    const float scale = 1.f / float(1u << (frame->header.bits_per_sample - 1));
-    for (unsigned c = 0; c < nc; ++c) {
-        for (unsigned i = 0; i < frame->header.blocksize; ++i) {
-            dec.ch[c].push_back(buffer[c][i] * scale);
+
+    ~OpusEncoder() override { ope_encoder_destroy(mEnc); }
+
+    void Write(const Planar& ch, size_t n) override
+    {
+        Interleave(ch, n, mInterleaved);
+        const int error = ope_encoder_write_float(mEnc, mInterleaved.data(), int(n));
+        if (error != OPE_OK) {
+            throw std::runtime_error(std::string("Opus: ") + ope_strerror(error));
         }
     }
-    dec.rate = frame->header.sample_rate;
-    dec.bits = frame->header.bits_per_sample;
-    return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
-}
 
-void FlacDError(const FLAC__StreamDecoder*, FLAC__StreamDecoderErrorStatus, void*) {}
-
-val DecodeFlac(const Bytes& bytes, bool ogg)
-{
-    FlacDecoding dec { MemFile { bytes } };
-    FLAC__StreamDecoder* d = FLAC__stream_decoder_new();
-    auto init = ogg ? FLAC__stream_decoder_init_ogg_stream : FLAC__stream_decoder_init_stream;
-    if (init(d, FlacDRead, FlacDSeek, FlacDTell, FlacDLength, FlacDEof, FlacDWrite, nullptr, FlacDError, &dec)
-        != FLAC__STREAM_DECODER_INIT_STATUS_OK) {
-        FLAC__stream_decoder_delete(d);
-        throw std::runtime_error("libFLAC could not start.");
-    }
-    FLAC__stream_decoder_process_until_end_of_stream(d);
-    FLAC__stream_decoder_delete(d);
-    return Decoded(dec.ch, dec.rate, std::string(ogg ? "Ogg FLAC" : "FLAC") + ", " + std::to_string(dec.bits) + "-bit");
-}
-
-// --- Opus (mod-opus) -----------------------------------------------------------------
-
-int OpeWrite(void* f, const unsigned char* ptr, opus_int32 len)
-{
-    ((MemFile*)f)->Write(ptr, len);
-    return 0;
-}
-
-int OpeClose(void*) { return 0; }
-
-// ExportOpus.cpp: bit rate, frame duration, VBR mode, application and cutoff; complexity 10.
-Bytes EncodeOpus(const Channels& ch, double rate, const val& o)
-{
-    MemFile file;
-    OpusEncCallbacks callbacks { OpeWrite, OpeClose };
-    OggOpusComments* comments = ope_comments_create();
-    ope_comments_add(comments, "ENCODER", "Audacity Web");
-    int error = 0;
-    const int family = ch.size() <= 2 ? 0 : 1;
-    OggOpusEnc* enc = ope_encoder_create_callbacks(&callbacks, &file, comments, opus_int32(std::lround(rate)),
-                                                   int(ch.size()), family, &error);
-    ope_comments_destroy(comments);
-    if (!enc) {
-        throw std::runtime_error(std::string("Opus: ") + ope_strerror(error));
-    }
-    const int bitrate = int(Num(o, "bitrate", OPUS_AUTO));
-    const int frame = int(Num(o, "frameDuration", 200)); // in tenths of ms, as Audacity
-    const int vbr = int(Num(o, "vbrMode", 1));           // 0 CBR, 1 VBR, 2 constrained VBR
-    const int application = int(Num(o, "application", OPUS_APPLICATION_AUDIO));
-    const int cutoff = int(Num(o, "cutoff", OPUS_AUTO));
-    const int frameSize = frame == 25 ? OPUS_FRAMESIZE_2_5_MS : frame == 50 ? OPUS_FRAMESIZE_5_MS
-                          : frame == 100 ? OPUS_FRAMESIZE_10_MS : frame == 400 ? OPUS_FRAMESIZE_40_MS
-                          : frame == 600 ? OPUS_FRAMESIZE_60_MS : OPUS_FRAMESIZE_20_MS;
-    ope_encoder_ctl(enc, OPUS_SET_APPLICATION(application));
-    ope_encoder_ctl(enc, OPUS_SET_BITRATE(bitrate));
-    ope_encoder_ctl(enc, OPUS_SET_COMPLEXITY(10));
-    ope_encoder_ctl(enc, OPUS_SET_BANDWIDTH(cutoff));
-    ope_encoder_ctl(enc, OPUS_SET_VBR(vbr == 0 ? 0 : 1));
-    ope_encoder_ctl(enc, OPUS_SET_VBR_CONSTRAINT(vbr == 2 ? 1 : 0));
-    ope_encoder_ctl(enc, OPUS_SET_EXPERT_FRAME_DURATION(frameSize));
-    const auto interleaved = Interleave(ch);
-    error = ope_encoder_write_float(enc, interleaved.data(), int(Frames(ch)));
-    if (error == OPE_OK) {
-        error = ope_encoder_drain(enc);
-    }
-    ope_encoder_destroy(enc);
-    if (error != OPE_OK) {
-        throw std::runtime_error(std::string("Opus: ") + ope_strerror(error));
-    }
-    return file.data;
-}
-
-val DecodeOpus(const Bytes& bytes)
-{
-    int error = 0;
-    OggOpusFile* of = op_open_memory(bytes.data(), bytes.size(), &error);
-    if (!of) {
-        throw std::runtime_error("This is not an Ogg Opus file.");
-    }
-    const int nc = op_channel_count(of, -1);
-    std::vector<float> data;
-    std::vector<float> buffer(size_t(5760) * std::max(nc, 2) * 2);
-    for (;;) {
-        int n = op_read_float(of, buffer.data(), int(buffer.size()), nullptr);
-        if (n <= 0) {
-            break;
+    std::vector<Bytes> Finish() override
+    {
+        const int error = ope_encoder_drain(mEnc);
+        if (error != OPE_OK) {
+            throw std::runtime_error(std::string("Opus: ") + ope_strerror(error));
         }
-        data.insert(data.end(), buffer.begin(), buffer.begin() + size_t(n) * nc);
+        return { std::move(mFile.data) };
     }
-    op_free(of);
-    // Opus decodes at 48 kHz, whatever the rate of the input was.
-    return Decoded(Deinterleave(data, nc), 48000, "Ogg Opus");
-}
 
-// --- MP2: twolame (mod-mp2) ------------------------------------------------------------
+private:
+    MemFile mFile;
+    OggOpusEnc* mEnc = nullptr;
+    std::vector<float> mInterleaved;
+};
 
-Bytes EncodeMp2(const Channels& ch, double rate, const val& o)
+// twolame (mod-mp2): MPEG-1 at 32 kHz and above, MPEG-2 below.
+class Mp2Encoder final : public Encoder
 {
-    if (ch.size() > 2) {
-        throw std::runtime_error("MP2 holds at most two channels.");
-    }
-    twolame_options* opts = twolame_init();
-    const bool mpeg1 = rate >= 32000;
-    twolame_set_version(opts, mpeg1 ? TWOLAME_MPEG1 : TWOLAME_MPEG2);
-    twolame_set_in_samplerate(opts, int(std::lround(rate)));
-    twolame_set_out_samplerate(opts, int(std::lround(rate)));
-    twolame_set_bitrate(opts, int(Num(o, "bitrate", mpeg1 ? 192 : 96)));
-    twolame_set_num_channels(opts, int(ch.size()));
-    twolame_set_mode(opts, ch.size() == 2 ? TWOLAME_STEREO : TWOLAME_MONO);
-    if (twolame_init_params(opts) != 0) {
-        twolame_close(&opts);
-        throw std::runtime_error("twolame does not accept these settings (rate or bit rate).");
-    }
-    Bytes out;
-    const size_t n = Frames(ch);
-    constexpr size_t chunk = 1152 * 8;
-    std::vector<unsigned char> buffer(16384 * 4);
-    std::vector<float> left(chunk), right(chunk);
-    for (size_t pos = 0; pos < n; pos += chunk) {
-        const size_t len = std::min(chunk, n - pos);
-        for (size_t i = 0; i < len; ++i) {
-            left[i] = Clip(ch[0][pos + i]);
-            right[i] = Clip(ch[ch.size() > 1 ? 1 : 0][pos + i]);
+public:
+    Mp2Encoder(int nc, double rate, const val& o)
+    {
+        if (nc > 2) {
+            throw std::runtime_error("MP2 holds at most two channels.");
         }
-        int bytes = twolame_encode_buffer_float32(opts, left.data(), right.data(), int(len), buffer.data(), int(buffer.size()));
+        mOpts = twolame_init();
+        const bool mpeg1 = rate >= 32000;
+        twolame_set_version(mOpts, mpeg1 ? TWOLAME_MPEG1 : TWOLAME_MPEG2);
+        twolame_set_in_samplerate(mOpts, int(std::lround(rate)));
+        twolame_set_out_samplerate(mOpts, int(std::lround(rate)));
+        twolame_set_bitrate(mOpts, int(Num(o, "bitrate", mpeg1 ? 192 : 96)));
+        twolame_set_num_channels(mOpts, nc);
+        twolame_set_mode(mOpts, nc == 2 ? TWOLAME_STEREO : TWOLAME_MONO);
+        if (twolame_init_params(mOpts) != 0) {
+            throw std::runtime_error("twolame does not accept these settings (rate or bit rate).");
+        }
+    }
+
+    ~Mp2Encoder() override { twolame_close(&mOpts); }
+
+    void Write(const Planar& ch, size_t n) override
+    {
+        mBuffer.resize(n * 4 + 16384);
+        const float* right = ch[ch.size() > 1 ? 1 : 0].data();
+        const int bytes = twolame_encode_buffer_float32(mOpts, ch[0].data(), right, int(n), mBuffer.data(), int(mBuffer.size()));
         if (bytes < 0) {
-            twolame_close(&opts);
             throw std::runtime_error("twolame failed to encode.");
         }
-        out.insert(out.end(), buffer.begin(), buffer.begin() + bytes);
+        mOut.insert(mOut.end(), mBuffer.begin(), mBuffer.begin() + bytes);
     }
-    int bytes = twolame_encode_flush(opts, buffer.data(), int(buffer.size()));
-    if (bytes > 0) {
-        out.insert(out.end(), buffer.begin(), buffer.begin() + bytes);
+
+    std::vector<Bytes> Finish() override
+    {
+        mBuffer.resize(16384);
+        const int bytes = twolame_encode_flush(mOpts, mBuffer.data(), int(mBuffer.size()));
+        if (bytes > 0) {
+            mOut.insert(mOut.end(), mBuffer.begin(), mBuffer.begin() + bytes);
+        }
+        return { std::move(mOut) };
     }
-    twolame_close(&opts);
-    return out;
-}
 
-// --- WavPack (mod-wavpack) ---------------------------------------------------------------
+private:
+    twolame_options* mOpts = nullptr;
+    Bytes mOut;
+    std::vector<unsigned char> mBuffer;
+};
 
-int WvBlockOut(void* f, void* data, int32_t bcount)
+// WavPack (mod-wavpack): ExportWavPack.cpp's quality, bit depth (32 is float), hybrid mode with a
+// bit rate, and its correction file.
+class WavPackEncoder final : public Encoder
 {
-    ((MemFile*)f)->Write(data, bcount);
-    return 1;
-}
-
-// ExportWavPack.cpp: quality, bit depth (32 is float), hybrid mode with a bit rate, correction file.
-std::vector<Bytes> EncodeWavPack(const Channels& ch, double rate, const val& o)
-{
-    const int quality = int(Num(o, "quality", 1));
-    const int bits = int(Num(o, "bitDepth", 16));
-    const bool hybrid = Num(o, "hybrid", 0) != 0;
-    const bool correction = hybrid && Num(o, "correction", 0) != 0;
-    const double bitRate = Num(o, "bitRate", 40);
-    MemFile main, wvc;
-    WavpackContext* wpc = WavpackOpenFileOutput(WvBlockOut, &main, correction ? &wvc : nullptr);
-    WavpackConfig config {};
-    config.num_channels = int(ch.size());
-    config.sample_rate = int(std::lround(rate));
-    config.bits_per_sample = bits;
-    config.bytes_per_sample = bits / 8;
-    config.float_norm_exp = bits == 32 ? 127 : 0;
-    config.channel_mask = ch.size() <= 2 ? 0x5 - int(ch.size()) : (ch.size() <= 18 ? (1U << ch.size()) - 1 : 0x3FFFF);
-    if (quality == 0) {
-        config.flags |= CONFIG_FAST_FLAG;
-    } else if (quality == 2) {
-        config.flags |= CONFIG_HIGH_FLAG;
-    } else if (quality == 3) {
-        config.flags |= CONFIG_HIGH_FLAG | CONFIG_VERY_HIGH_FLAG;
-    }
-    if (hybrid) {
-        config.flags |= CONFIG_HYBRID_FLAG;
-        config.bitrate = float(bitRate / 10.0);
-        if (correction) {
-            config.flags |= CONFIG_CREATE_WVC;
+public:
+    WavPackEncoder(int nc, double rate, size_t frames, const val& o)
+        : mChannels(nc)
+        , mBits(int(Num(o, "bitDepth", 16)))
+    {
+        const int quality = int(Num(o, "quality", 1));
+        const bool hybrid = Num(o, "hybrid", 0) != 0;
+        mCorrection = hybrid && Num(o, "correction", 0) != 0;
+        ditherBits = mBits == 16 ? 16 : 0;
+        auto blockOut = [](void* f, void* data, int32_t bcount) {
+            ((MemFile*)f)->Write(data, bcount);
+            return 1;
+        };
+        mWpc = WavpackOpenFileOutput(blockOut, &mMain, mCorrection ? &mWvc : nullptr);
+        WavpackConfig config {};
+        config.num_channels = nc;
+        config.sample_rate = int(std::lround(rate));
+        config.bits_per_sample = mBits;
+        config.bytes_per_sample = mBits / 8;
+        config.float_norm_exp = mBits == 32 ? 127 : 0;
+        config.channel_mask = nc <= 2 ? 0x5 - nc : (nc <= 18 ? (1U << nc) - 1 : 0x3FFFF);
+        if (quality == 0) {
+            config.flags |= CONFIG_FAST_FLAG;
+        } else if (quality == 2) {
+            config.flags |= CONFIG_HIGH_FLAG;
+        } else if (quality == 3) {
+            config.flags |= CONFIG_HIGH_FLAG | CONFIG_VERY_HIGH_FLAG;
+        }
+        if (hybrid) {
+            config.flags |= CONFIG_HYBRID_FLAG;
+            config.bitrate = float(Num(o, "bitRate", 40) / 10.0);
+            if (mCorrection) {
+                config.flags |= CONFIG_CREATE_WVC;
+            }
+        }
+        if (!WavpackSetConfiguration64(mWpc, &config, int64_t(frames), nullptr) || !WavpackPackInit(mWpc)) {
+            throw std::runtime_error(std::string("WavPack: ") + WavpackGetErrorMessage(mWpc));
         }
     }
-    if (!WavpackSetConfiguration64(wpc, &config, Frames(ch), nullptr) || !WavpackPackInit(wpc)) {
-        std::string message = WavpackGetErrorMessage(wpc);
-        WavpackCloseFile(wpc);
-        throw std::runtime_error("WavPack: " + message);
+
+    ~WavPackEncoder() override
+    {
+        if (mWpc) {
+            WavpackCloseFile(mWpc);
+        }
     }
-    Channels input = ch;
-    if (bits == 16) {
-        Dither(input, 16);
-    }
-    const size_t n = Frames(ch), nc = ch.size();
-    constexpr size_t chunk = 4096;
-    std::vector<int32_t> buffer(chunk * nc);
-    const double scale = bits == 16 ? 32767.0 : 8388607.0;
-    for (size_t pos = 0; pos < n; pos += chunk) {
-        const size_t len = std::min(chunk, n - pos);
-        for (size_t i = 0; i < len; ++i) {
-            for (size_t c = 0; c < nc; ++c) {
-                const float s = input[c][pos + i];
-                if (bits == 32) {
-                    float f = s;
-                    std::memcpy(&buffer[i * nc + c], &f, 4);
+
+    void Write(const Planar& ch, size_t n) override
+    {
+        const double scale = mBits == 16 ? 32767.0 : 8388607.0;
+        mBuffer.resize(n * mChannels);
+        for (size_t i = 0; i < n; ++i) {
+            for (int c = 0; c < mChannels; ++c) {
+                const float s = ch[c][i];
+                if (mBits == 32) {
+                    std::memcpy(&mBuffer[i * mChannels + c], &s, 4);
                 } else {
-                    buffer[i * nc + c] = int32_t(std::clamp(std::lround(s * scale), long(-scale - 1), long(scale)));
+                    mBuffer[i * mChannels + c] = int32_t(std::clamp(std::lround(s * scale), long(-scale - 1), long(scale)));
                 }
             }
         }
-        if (!WavpackPackSamples(wpc, buffer.data(), uint32_t(len))) {
-            std::string message = WavpackGetErrorMessage(wpc);
-            WavpackCloseFile(wpc);
-            throw std::runtime_error("WavPack: " + message);
+        if (!WavpackPackSamples(mWpc, mBuffer.data(), uint32_t(n))) {
+            throw std::runtime_error(std::string("WavPack: ") + WavpackGetErrorMessage(mWpc));
         }
     }
-    WavpackFlushSamples(wpc);
-    WavpackCloseFile(wpc);
-    std::vector<Bytes> files { main.data };
-    if (correction) {
-        files.push_back(wvc.data);
-    }
-    return files;
-}
 
-int32_t WvRead(void* f, void* data, int32_t bcount) { return int32_t(((MemFile*)f)->Read(data, bcount)); }
-int64_t WvGetPos(void* f) { return ((MemFile*)f)->pos; }
-int WvSetPosAbs(void* f, int64_t pos) { return ((MemFile*)f)->Seek(pos, SEEK_SET) ? 0 : -1; }
-int WvSetPosRel(void* f, int64_t delta, int mode) { return ((MemFile*)f)->Seek(delta, mode) ? 0 : -1; }
-int WvPushBack(void* f, int c)
-{
-    auto& m = *(MemFile*)f;
-    if (m.pos == 0) {
-        return EOF;
-    }
-    m.data[--m.pos] = (unsigned char)c;
-    return c;
-}
-
-int64_t WvLength(void* f) { return ((MemFile*)f)->data.size(); }
-int WvCanSeek(void*) { return 1; }
-int WvTruncate(void*) { return 0; }
-int WvClose(void*) { return 0; }
-
-val DecodeWavPack(const Bytes& bytes)
-{
-    MemFile file { bytes };
-    WavpackStreamReader64 reader { WvRead, nullptr, WvGetPos, WvSetPosAbs, WvSetPosRel, WvPushBack,
-                                   WvLength, WvCanSeek, WvTruncate, WvClose };
-    char error[80] = {};
-    WavpackContext* wpc = WavpackOpenFileInputEx64(&reader, &file, nullptr, error, OPEN_NORMALIZE, 0);
-    if (!wpc) {
-        throw std::runtime_error(std::string("WavPack: ") + error);
-    }
-    const int nc = WavpackGetNumChannels(wpc);
-    const int bytesPerSample = WavpackGetBytesPerSample(wpc);
-    const bool isFloat = WavpackGetMode(wpc) & MODE_FLOAT;
-    const double rate = WavpackGetSampleRate(wpc);
-    const float scale = 1.f / float(1u << (bytesPerSample * 8 - 1));
-    Channels ch(nc);
-    std::vector<int32_t> buffer(size_t(4096) * nc);
-    for (;;) {
-        uint32_t n = WavpackUnpackSamples(wpc, buffer.data(), 4096);
-        if (!n) {
-            break;
+    std::vector<Bytes> Finish() override
+    {
+        WavpackFlushSamples(mWpc);
+        WavpackCloseFile(mWpc);
+        mWpc = nullptr;
+        std::vector<Bytes> files;
+        files.push_back(std::move(mMain.data));
+        if (mCorrection) {
+            files.push_back(std::move(mWvc.data));
         }
-        for (uint32_t i = 0; i < n; ++i) {
-            for (int c = 0; c < nc; ++c) {
-                const int32_t v = buffer[size_t(i) * nc + c];
-                float s;
-                if (isFloat) {
-                    std::memcpy(&s, &v, 4);
-                } else {
-                    s = v * scale;
+        return files;
+    }
+
+private:
+    int mChannels;
+    int mBits;
+    bool mCorrection = false;
+    MemFile mMain, mWvc;
+    WavpackContext* mWpc = nullptr;
+    std::vector<int32_t> mBuffer;
+};
+
+/**
+ * An export: made with the format and options, then written slice by slice
+ * (so that a long recording is never copied whole), then finished.
+ *
+ *   const s = new Module.Session('mp3', { mode: 'SET' }, 2, 44100, frames);
+ *   s.write([left, right]); ...   // any number of slices
+ *   const files = s.finish();     // [Uint8Array...]
+ */
+class Session
+{
+public:
+    Session(const std::string& format, const val& o, int channels, double rate, double frames)
+        : mPlanar(channels, std::vector<float>(kBlock))
+    {
+        if (channels <= 0 || frames <= 0) {
+            throw std::runtime_error("There is no audio to export.");
+        }
+        const size_t total = size_t(frames);
+        if (format == "sndfile") {
+            mEnc = std::make_unique<SndfileEncoder>(channels, rate, int(Num(o, "format", SF_FORMAT_WAV | SF_FORMAT_PCM_16)));
+        } else if (format == "mp3") {
+            mEnc = std::make_unique<Mp3Encoder>(channels, rate, o);
+        } else if (format == "ogg") {
+            mEnc = std::make_unique<VorbisEncoder>(channels, rate, o);
+        } else if (format == "flac") {
+            mEnc = std::make_unique<FlacEncoder>(channels, rate, total, o);
+        } else if (format == "opus") {
+            mEnc = std::make_unique<OpusEncoder>(channels, rate, o);
+        } else if (format == "mp2") {
+            mEnc = std::make_unique<Mp2Encoder>(channels, rate, o);
+        } else if (format == "wavpack") {
+            mEnc = std::make_unique<WavPackEncoder>(channels, rate, total, o);
+        } else {
+            throw std::runtime_error("Unknown format: " + format);
+        }
+        if (mEnc->ditherBits) {
+            mLsb = 1.f / float(1 << (mEnc->ditherBits - 1));
+        }
+        // One generator per channel: the noise follows the samples, however they are sliced.
+        for (int c = 0; c < channels; ++c) {
+            mRng.emplace_back(12345u + unsigned(c));
+        }
+    }
+
+    /** A slice of the audio: one Float32Array per channel. */
+    void write(const val& channels)
+    {
+        const Input in(channels);
+        if (in.channels() != int(mPlanar.size())) {
+            throw std::runtime_error("The slice has another number of channels.");
+        }
+        for (size_t pos = 0; pos < in.frames(); pos += kBlock) {
+            const size_t n = std::min(kBlock, in.frames() - pos);
+            for (int c = 0; c < in.channels(); ++c) {
+                float* p = mPlanar[c].data();
+                in.Read(c, pos, n, p);
+                for (size_t i = 0; i < n; ++i) {
+                    float s = p[i];
+                    if (mLsb) {
+                        s += (mUni(mRng[c]) - mUni(mRng[c])) * mLsb;
+                    }
+                    p[i] = Clip(s);
                 }
-                ch[c].push_back(s);
             }
+            mEnc->Write(mPlanar, n);
         }
     }
-    const std::string desc = "WavPack, " + std::string(isFloat ? "32-bit float" : std::to_string(WavpackGetBitsPerSample(wpc)) + "-bit");
-    WavpackCloseFile(wpc);
-    return Decoded(ch, rate, desc);
+
+    val finish()
+    {
+        auto files = mEnc->Finish();
+        auto result = val::array();
+        for (auto& f : files) {
+            result.call<void>("push", ToUint8Array(f));
+            Bytes().swap(f);
+        }
+        return result;
+    }
+
+private:
+    std::unique_ptr<Encoder> mEnc;
+    Planar mPlanar;
+    float mLsb = 0.f;
+    std::vector<std::mt19937> mRng;
+    std::uniform_real_distribution<float> mUni { 0.f, 1.f };
+};
+
+/** All at once, for tests: a session written in one slice. */
+val Encode(const std::string& format, const val& options, const val& channels, double rate)
+{
+    const Input in(channels);
+    Session session(format, options, in.channels(), rate, double(in.frames()));
+    session.write(channels);
+    return session.finish();
 }
 
 // --- Entry points ------------------------------------------------------------------
 
-val Encode(const std::string& format, const val& options, const val& channels, double rate)
-{
-    const auto ch = ReadChannels(channels);
-    std::vector<Bytes> files;
-    if (format == "sndfile") {
-        files.push_back(EncodeSndfile(ch, rate, int(Num(options, "format", SF_FORMAT_WAV | SF_FORMAT_PCM_16))));
-    } else if (format == "mp3") {
-        files.push_back(EncodeMp3(ch, rate, options));
-    } else if (format == "ogg") {
-        files.push_back(EncodeVorbis(ch, rate, options));
-    } else if (format == "flac") {
-        files.push_back(EncodeFlac(ch, rate, options));
-    } else if (format == "opus") {
-        files.push_back(EncodeOpus(ch, rate, options));
-    } else if (format == "mp2") {
-        files.push_back(EncodeMp2(ch, rate, options));
-    } else if (format == "wavpack") {
-        files = EncodeWavPack(ch, rate, options);
-    } else {
-        throw std::runtime_error("Unknown format: " + format);
-    }
-    auto result = val::array();
-    for (const auto& f : files) {
-        result.call<void>("push", ToUint8Array(f));
-    }
-    return result;
-}
 
-val Decode(const std::string& decoder, const val& bytes)
+val Decode(const std::string& decoder, const val& file)
 {
-    const auto data = ReadBytes(bytes);
+    Source src(file);
     if (decoder == "sndfile") {
-        return DecodeSndfile(data);
+        return DecodeSndfile(src);
     } else if (decoder == "mpg123") {
-        return DecodeMpg123(data);
+        return DecodeMpg123(src);
     } else if (decoder == "vorbis") {
-        return DecodeVorbis(data);
+        return DecodeVorbis(src);
     } else if (decoder == "flac") {
-        return DecodeFlac(data, false);
+        return DecodeFlac(src, false);
     } else if (decoder == "oggflac") {
-        return DecodeFlac(data, true);
+        return DecodeFlac(src, true);
     } else if (decoder == "opus") {
-        return DecodeOpus(data);
+        return DecodeOpus(src);
     } else if (decoder == "wavpack") {
-        return DecodeWavPack(data);
+        return DecodeWavPack(src);
     }
     throw std::runtime_error("Unknown decoder: " + decoder);
 }
@@ -1068,6 +1210,10 @@ std::string Versions()
 } // namespace
 
 EMSCRIPTEN_BINDINGS(audacity_codecs) {
+    emscripten::class_<Session>("Session")
+        .constructor<std::string, val, int, double, double>()
+        .function("write", &Session::write)
+        .function("finish", &Session::finish);
     emscripten::function("encode", &Encode);
     emscripten::function("decode", &Decode);
     emscripten::function("sndfileFormats", &SndfileFormats);

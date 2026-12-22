@@ -104,6 +104,9 @@
         (resampled from {{ project.rate() }} Hz)
       }. The audible tracks are mixed with their gain and pan.
     </p>
+    @if (busy() && project.task()) {
+      <p class="summary" role="status">{{ project.task() }}</p>
+    }
     <div class="buttons">
       <button type="button" class="btn" (click)="close()">Cancel</button>
       <button type="submit" class="btn btn-primary" [disabled]="busy()">

@@ -38,7 +38,7 @@ const manifest = JSON.parse(readFileSync(join(WEB, '.cache/fixtures/manifest.jso
 let failed = 0;
 for (const { file } of manifest) {
   const bytes = new Uint8Array(readFileSync(join(WEB, '.cache/fixtures/files', file)));
-  const r = await call({ op: 'decode', bytes, name: file });
+  const r = await call({ op: 'decode', file: bytes, name: file });
   if (r.ok) {
     const { decoder, sampleRate, channels, info } = r.result;
     console.log(`ok   ${file.padEnd(36)} ${decoder.padEnd(8)} ${String(sampleRate).padStart(6)} Hz ${channels.length} ch ${(channels[0].length / sampleRate).toFixed(2)} s  ${info}`);

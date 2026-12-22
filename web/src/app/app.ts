@@ -60,7 +60,9 @@ export class App {
   protected readonly sampleRates = SAMPLE_RATES;
   protected readonly formatTime = formatTime;
   /** Audacity's import extensions; any other file is tried too, when dropped. */
-  protected readonly accept = ['audio/*', 'video/*', ...IMPORT_EXTENSIONS.map((e) => `.${e}`)].join(',');
+  protected readonly accept = window.matchMedia('(pointer: coarse)').matches
+    ? '' // Android's picker filters by MIME type and would hide .wv, .opus, .ape…: all files, then.
+    : ['audio/*', 'video/*', ...IMPORT_EXTENSIONS.map((e) => `.${e}`)].join(',');
 
   private readonly prefs = readStored<LayoutPrefs>(LAYOUT_KEY) ?? {};
   private readonly narrowQuery = window.matchMedia(NARROW);

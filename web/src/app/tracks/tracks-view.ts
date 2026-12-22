@@ -18,7 +18,10 @@ import { ViewState } from '../core/view';
 import { Lane } from './lane';
 import { WaveColors, rulerLabel, rulerStep } from './waveform';
 
+/** The width of the track headers: narrower on a phone. */
 const HEADER_WIDTH = 188;
+const NARROW_HEADER_WIDTH = 124;
+const NARROW = '(max-width: 599px)';
 
 interface Drag {
   kind: 'select' | 'ruler' | 'thumb';
@@ -48,7 +51,9 @@ export class TracksView {
   readonly record = output<void>();
   readonly generate = output<string>();
 
-  protected readonly headerWidth = HEADER_WIDTH;
+  private readonly narrowQuery = window.matchMedia(NARROW);
+  protected readonly narrow = signal(this.narrowQuery.matches);
+  protected readonly headerWidth = computed(() => (this.narrow() ? NARROW_HEADER_WIDTH : HEADER_WIDTH));
   private readonly ruler = viewChild<ElementRef<HTMLCanvasElement>>('ruler');
   private readonly lanesArea = viewChild.required<ElementRef<HTMLElement>>('lanes');
   private readonly scrollbar = viewChild<ElementRef<HTMLElement>>('scrollbar');
@@ -93,10 +98,11 @@ export class TracksView {
 
   constructor() {
     const host = inject(ElementRef<HTMLElement>);
+    this.narrowQuery.addEventListener('change', (e) => this.narrow.set(e.matches));
     afterNextRender(() => {
       const observer = new ResizeObserver(() => {
         const lanes = this.lanesArea().nativeElement.getBoundingClientRect();
-        this.view.width.set(Math.max(100, lanes.width - HEADER_WIDTH));
+        this.view.width.set(Math.max(100, lanes.width - this.headerWidth()));
         const ruler = this.ruler()?.nativeElement.getBoundingClientRect();
         if (ruler) this.rulerSize.set({ width: ruler.width, height: ruler.height, dpr: window.devicePixelRatio || 1 });
       });
@@ -163,7 +169,7 @@ export class TracksView {
 
   private laneX(event: PointerEvent | MouseEvent): number {
     const rect = this.lanesArea().nativeElement.getBoundingClientRect();
-    return event.clientX - rect.left - HEADER_WIDTH;
+    return event.clientX - rect.left - this.headerWidth();
   }
 
   private trackIndexAt(clientY: number): number {

@@ -88,7 +88,11 @@ node scripts/test-imports.mjs   # imports them through the real worker, in Node
 npm test              # unit tests (Vitest)
 npx playwright install chromium
 npx playwright test   # end-to-end tests in Chromium: editing, recording with a fake microphone,
-                      # importing every fixture and exporting to every format (e2e/formats.spec.ts)
+                      # importing every fixture and exporting to every format (e2e/formats.spec.ts),
+                      # and a 10-minute recording converted on a phone (e2e/mobile.spec.ts)
+npx playwright install firefox && npx playwright test -c playwright.firefox.config.ts
+                      # the format and phone tests in Firefox, at a phone's size
+LIVE_URL=https://…/ npx playwright test -c playwright.live.config.ts   # against a deployed site
 ```
 
 `npm run build` writes the site to `dist/`. Its paths are relative and it needs no server of its own:
@@ -108,6 +112,12 @@ any static host works (the wasm must be served as `application/wasm`).
 | `src/app/tracks`            | The tracks: ruler, headers, waveforms (canvas, with min/max summaries)     |
 | `src/app/panels`            | The effects list, the effect form, history, export and about dialogs       |
 | `e2e`                       | Playwright tests                                                           |
+
+Long recordings fit in a phone: an imported file is read by the decoders on demand
+(`FileReaderSync` in the worker, `native/codecs/stream.h`), never whole, and decoded straight into
+the track's arrays; an export is encoded a slice of 10 seconds at a time (`Session`), so the mix is
+never copied whole either. A 30-minute 32-bit float WAV (345 MB) converts to MP3 with the page at
+about 620 MB, against 4 GB before.
 
 Audio arrays are never modified in place: an edit makes new ones, so the undo history only keeps
 references, and the waveform summaries are cached per array.

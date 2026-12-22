@@ -315,3 +315,14 @@
   justify-content: center;
   gap: 8px;
 }
+
+/* Phones: a compact header. */
+.row.narrow .info,
+.row.narrow .order,
+.row.narrow .value {
+  display: none;
+}
+
+.row.narrow .header {
+  padding-right: 4px;
+}

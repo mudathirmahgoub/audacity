@@ -41,6 +41,14 @@ async function importFile(page: Page, path: string) {
 }
 
 const toast = (page: Page) => page.locator('.toast');
+
+/** Picks an effect of the list, opening the drawer first on a phone. */
+async function pickEffect(page: Page, name: string) {
+  const item = page.locator('app-effects-list').getByRole('button', { name, exact: true });
+  const toggle = page.getByRole('button', { name: 'Show the effects' });
+  if (await toggle.isVisible()) await toggle.click();
+  await item.click();
+}
 const lengthSeconds = async (page: Page) => {
   const text = (await page.locator('.statusbar').textContent()) ?? '';
   const m = /Length (?:(\d+):)?(\d+):(\d+\.\d+)/.exec(text);
@@ -154,7 +162,7 @@ test.describe('export', () => {
     test(`exports ${c.title}, and imports it back`, async ({ page }) => {
       await ready(page);
       // A 2-second stereo tone, made by the app.
-      await page.locator('app-effects-list').getByRole('button', { name: 'Tone', exact: true }).click();
+      await pickEffect(page, 'Tone');
       await page.locator('#p-duration').fill('2');
       await page.locator('#p-duration').dispatchEvent('change');
       await page.getByRole('button', { name: 'Generate', exact: true }).click();

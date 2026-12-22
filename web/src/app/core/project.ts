@@ -291,14 +291,13 @@ export class Project {
     for (const file of files) {
       this.task.set(`Importing ${file.name}…`);
       try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
         let decoded;
         try {
-          decoded = await this.codecs.decode(bytes.slice(), file.name);
+          decoded = await this.codecs.decode(file, file.name);
         } catch (e) {
           // Last, what the browser itself decodes.
           try {
-            const buffer = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(bytes.buffer.slice(0));
+            const buffer = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(await file.arrayBuffer());
             const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c).slice());
             decoded = { channels, sampleRate: buffer.sampleRate, info: 'decoded by the browser', decoder: 'browser' };
           } catch {
@@ -635,14 +634,28 @@ export class Project {
   /** The audible tracks mixed, with their gain and pan, between `start` and `end` seconds. */
   mixdown(start: number, end: number, numChannels: 1 | 2): Float32Array[] {
     const rate = this.rate();
-    const a = Math.round(start * rate);
-    const n = Math.max(0, Math.round(end * rate) - a);
-    const out = Array.from({ length: numChannels }, () => new Float32Array(n));
+    const first = Math.round(start * rate);
+    return this.mixFrames(first, Math.max(0, Math.round(end * rate) - first), numChannels);
+  }
+
+  /** The mix of `count` frames from frame `first`: exports read it a slice at a time. */
+  private mixFrames(first: number, count: number, numChannels: 1 | 2): Float32Array[] {
+    const audible = this.audibleTracks();
+    const only = audible[0];
+    if (audible.length === 1 && only.gainDb === 0 && only.pan === 0 && only.channels.length === numChannels) {
+      // The mix is the track itself.
+      return only.channels.map((c) => {
+        const out = new Float32Array(count);
+        out.set(c.subarray(first, first + count));
+        return out;
+      });
+    }
+    const out = Array.from({ length: numChannels }, () => new Float32Array(count));
     const add = (dest: Float32Array, src: Float32Array, g: number) => {
-      const len = Math.min(n, src.length - a);
-      if (g !== 0) for (let i = 0; i < len; i++) dest[i] += src[a + i] * g;
+      const len = Math.min(count, src.length - first);
+      if (g !== 0) for (let i = 0; i < len; i++) dest[i] += src[first + i] * g;
     };
-    for (const t of this.audibleTracks()) {
+    for (const t of audible) {
       const gain = 10 ** (t.gainDb / 20);
       const [l, r] = t.channels;
       if (numChannels === 1) {
@@ -675,13 +688,27 @@ export class Project {
       options.scope === 'selection' && this.hasSelection() ? this.selection() : { start: 0, end: this.duration() };
     this.task.set(`Exporting as ${format.name}…`);
     try {
-      let mix = this.mixdown(start, end, options.channels);
-      mix = await resample(mix, this.rate(), options.rate);
+      const rate = this.rate();
+      const first = Math.round(start * rate);
+      const frames = Math.max(0, Math.round(end * rate) - first);
+      // libopusenc resamples to 48 kHz itself: Opus is given the project's rate, and streamed too.
+      const encodeRate = format.id === 'opus' && options.rate === 48000 ? rate : options.rate;
       const encoderOptions =
         format.encoder === 'sndfile'
           ? { format: options.sndfileFormat }
           : (format.encoderOptions?.({ ...options.values, rate: options.rate }) ?? options.values);
-      const files = await this.codecs.encode(format.encoder, encoderOptions, mix, options.rate);
+      // The mix, a slice at a time (a long recording is never copied whole), unless it must be
+      // resampled to a rate the format takes.
+      let total = frames;
+      let read = (from: number, to: number) => this.mixFrames(first + from, to - from, options.channels);
+      if (encodeRate !== rate) {
+        const whole = await resample(this.mixFrames(first, frames, options.channels), rate, encodeRate);
+        total = whole[0].length;
+        read = (from, to) => whole.map((c) => c.slice(from, to));
+      }
+      const files = await this.codecs.encodeStream(format.encoder, encoderOptions, options.channels, encodeRate, total, read, (p) =>
+        this.task.set(`Exporting as ${format.name}… ${Math.round(p * 100)}%`),
+      );
       const base = options.fileName.replace(new RegExp(`\\.${options.extension}$`, 'i'), '');
       const name = `${base}.${options.extension}`;
       download(new Blob([files[0] as Uint8Array<ArrayBuffer>], { type: 'application/octet-stream' }), name);
