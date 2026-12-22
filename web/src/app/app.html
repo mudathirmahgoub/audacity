@@ -1,0 +1,237 @@
+<div class="shell" [class.sidebar-open]="sidebarOpen()" [class.narrow]="narrow()">
+  <header class="topbar">
+    <button
+      type="button"
+      class="icon-btn"
+      aria-controls="effects"
+      [attr.aria-expanded]="sidebarOpen()"
+      [attr.aria-label]="sidebarOpen() ? 'Hide the effects' : 'Show the effects'"
+      title="Effects"
+      (click)="sidebarOpen.set(!sidebarOpen())"
+    >
+      <i class="codicon codicon-layout-sidebar-left" aria-hidden="true"></i>
+    </button>
+
+    <span class="brand" title="Audacity, in your browser">
+      <img src="logo.svg" height="34" alt="Audacity" />
+      <span class="web">web</span>
+    </span>
+    <span class="project-name" [title]="project.name()">{{ project.name() }}</span>
+
+    <span class="spacer"></span>
+
+    <div class="file-actions">
+      <button type="button" class="icon-btn" title="New project" aria-label="New project" (click)="newProject()">
+        <i class="codicon codicon-new-file" aria-hidden="true"></i>
+      </button>
+      <button type="button" class="icon-btn" title="Open audio files (Ctrl/⌘ + O)" aria-label="Open audio files" (click)="openFiles()">
+        <i class="codicon codicon-folder-opened" aria-hidden="true"></i>
+      </button>
+      <button type="button" class="icon-btn" title="Export (Ctrl/⌘ + Shift + E)" aria-label="Export" (click)="exportAudio()">
+        <i class="codicon codicon-desktop-download" aria-hidden="true"></i>
+      </button>
+      <button
+        type="button"
+        class="icon-btn"
+        [title]="themes.theme() === 'dark' ? 'Switch to the light theme' : 'Switch to the dark theme'"
+        [attr.aria-label]="themes.theme() === 'dark' ? 'Switch to the light theme' : 'Switch to the dark theme'"
+        (click)="themes.toggle()"
+      >
+        <i class="codicon codicon-color-mode" aria-hidden="true"></i>
+      </button>
+      <button type="button" class="icon-btn" title="About and keyboard shortcuts" aria-label="About" (click)="openAbout()">
+        <i class="codicon codicon-info" aria-hidden="true"></i>
+      </button>
+    </div>
+
+    <div class="transport">
+      <button type="button" class="icon-btn" title="Skip to start (Home)" aria-label="Skip to start" (click)="toStart()">
+        <i class="codicon codicon-debug-reverse-continue" aria-hidden="true"></i>
+      </button>
+      <span class="clock mono" aria-label="Time" [class.live]="playback.playing() || recorder.recording()">{{
+        formatTime(clock())
+      }}</span>
+      <button type="button" class="icon-btn" title="Skip to end (End)" aria-label="Skip to end" (click)="toEnd()">
+        <i class="codicon codicon-debug-continue" aria-hidden="true"></i>
+      </button>
+    </div>
+
+    <button
+      type="button"
+      class="btn record"
+      [class.on]="recorder.recording()"
+      [title]="recorder.recording() ? 'Stop recording (R)' : 'Record from the microphone into a new track (R)'"
+      (click)="toggleRecord()"
+    >
+      <i class="codicon" [class.codicon-record]="!recorder.recording()" [class.codicon-debug-stop]="recorder.recording()" aria-hidden="true"></i>
+      <span>{{ recorder.recording() ? 'Stop' : 'Record' }}</span>
+      @if (recorder.recording()) {
+        <span class="meter" aria-hidden="true"><span [style.width.%]="recorder.level() * 100"></span></span>
+      }
+    </button>
+    <button
+      type="button"
+      class="btn play"
+      [class.btn-primary]="!playback.playing()"
+      [class.btn-danger]="playback.playing()"
+      [title]="playback.playing() ? 'Stop (Space)' : 'Play the selection, or from the cursor (Space)'"
+      (click)="togglePlay()"
+    >
+      <i class="codicon" [class.codicon-play]="!playback.playing()" [class.codicon-debug-stop]="playback.playing()" aria-hidden="true"></i>
+      <span>{{ playback.playing() ? 'Stop' : 'Play' }}</span>
+    </button>
+
+    <input #file type="file" accept="audio/*,video/*,.wav,.mp3,.flac,.ogg,.opus,.m4a,.aac,.aif,.aiff,.webm" multiple hidden (change)="onFileChosen($event)" />
+  </header>
+
+  <div class="body">
+    <aside id="effects" class="sidebar" [attr.inert]="sidebarOpen() ? null : ''">
+      <app-effects-list [active]="effectId()" (picked)="pickEffect($event)" />
+    </aside>
+    <div class="backdrop" (click)="sidebarOpen.set(false)"></div>
+
+    <main class="workspace">
+      <section class="tracks-pane" aria-label="Tracks">
+        <div class="toolbar" role="toolbar" aria-label="Edit">
+          <div class="group">
+            <button type="button" class="icon-btn" title="Undo (Ctrl/⌘ + Z)" aria-label="Undo" [disabled]="!project.canUndo()" (click)="project.undo()">
+              <i class="codicon codicon-discard" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn" title="Redo (Ctrl/⌘ + Shift + Z)" aria-label="Redo" [disabled]="!project.canRedo()" (click)="project.redo()">
+              <i class="codicon codicon-redo" aria-hidden="true"></i>
+            </button>
+          </div>
+          <div class="group">
+            <button type="button" class="icon-btn" title="Cut (Ctrl/⌘ + X)" aria-label="Cut" [disabled]="!project.hasSelection()" (click)="project.cut()">
+              <i class="codicon codicon-scissors" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn" title="Copy (Ctrl/⌘ + C)" aria-label="Copy" [disabled]="!project.hasSelection()" (click)="project.copy()">
+              <i class="codicon codicon-copy" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn" title="Paste at the cursor (Ctrl/⌘ + V)" aria-label="Paste" [disabled]="!project.hasClipboard()" (click)="project.paste()">
+              <i class="codicon codicon-clippy" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn" title="Delete (Delete)" aria-label="Delete" [disabled]="!project.hasSelection()" (click)="project.deleteSelection()">
+              <i class="codicon codicon-trash" aria-hidden="true"></i>
+            </button>
+          </div>
+          <div class="group">
+            <button type="button" class="btn small" title="Keep only the selection (Ctrl/⌘ + T)" [disabled]="!project.hasSelection()" (click)="project.trim()">Trim</button>
+            <button type="button" class="btn small" title="Replace the selection with silence (Ctrl/⌘ + L)" [disabled]="!project.hasSelection()" (click)="project.silence()">Silence</button>
+            <button type="button" class="btn small" title="The selection as a new track (Ctrl/⌘ + D)" [disabled]="!project.hasSelection()" (click)="project.duplicate()">Duplicate</button>
+            <button type="button" class="btn small" title="Split the stereo tracks into two mono tracks" [disabled]="!project.tracks().length" (click)="project.splitStereo()">Split stereo</button>
+          </div>
+          <span class="spacer"></span>
+          <div class="group">
+            <button
+              type="button"
+              class="icon-btn"
+              title="Loop the playback (Shift + Space)"
+              aria-label="Loop"
+              [attr.aria-pressed]="playback.looping()"
+              (click)="playback.looping.set(!playback.looping())"
+            >
+              <i class="codicon codicon-sync" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn" title="Zoom in (=)" aria-label="Zoom in" (click)="view.zoomIn()">
+              <i class="codicon codicon-zoom-in" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn" title="Zoom out (−)" aria-label="Zoom out" (click)="view.zoomOut()">
+              <i class="codicon codicon-zoom-out" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn" title="Zoom to the selection (Ctrl/⌘ + E)" aria-label="Zoom to the selection" [disabled]="!project.hasSelection()" (click)="view.zoomToSelection()">
+              <i class="codicon codicon-screen-full" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn" title="Fit the project (Ctrl/⌘ + F)" aria-label="Fit the project" (click)="view.fit()">
+              <i class="codicon codicon-screen-normal" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+
+        <app-tracks-view
+          class="tracks"
+          (openFiles)="openFiles()"
+          (record)="toggleRecord()"
+          (generate)="generateFromEmpty($event)"
+        />
+      </section>
+
+      <div
+        class="splitter"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize the panel"
+        (pointerdown)="onSplitterDown($event)"
+      ></div>
+
+      <section class="panel" aria-label="Effect and history" [style.--panel-size.px]="panelSize()">
+        <div class="tabs" role="tablist">
+          <button type="button" role="tab" class="tab" [attr.aria-selected]="tab() === 'effect'" (click)="tab.set('effect')">
+            <i class="codicon codicon-wand" aria-hidden="true"></i>
+            <span>{{ activeEffect()?.name ?? 'Effect' }}</span>
+          </button>
+          <button type="button" role="tab" class="tab" [attr.aria-selected]="tab() === 'history'" (click)="tab.set('history')">
+            <i class="codicon codicon-history" aria-hidden="true"></i>
+            <span>History</span>
+            @if (project.history().labels.length) {
+              <span class="badge">{{ project.history().current }}</span>
+            }
+          </button>
+        </div>
+        <div class="tabpanel" role="tabpanel">
+          @switch (tab()) {
+            @case ('effect') {
+              <app-effect-panel [effect]="activeEffect()" />
+            }
+            @case ('history') {
+              <app-history-panel />
+            }
+          }
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="statusbar">
+    <span class="status" role="status" [attr.data-kind]="statusKind()">
+      @if (statusKind() === 'running') {
+        <span class="spinner small"></span>
+      } @else {
+        <i class="dot" aria-hidden="true"></i>
+      }
+      <span>{{ statusText() }}</span>
+    </span>
+    <span class="spacer"></span>
+    <span class="mono">{{ selectionText() }}</span>
+    <span class="mono" title="Length of the project">Length {{ formatTime(project.duration()) }}</span>
+    <label class="rate" title="The sample rate of the project (set by the first file imported)">
+      <span>Rate</span>
+      <select [value]="project.rate()" [disabled]="project.tracks().length > 0" (change)="setRate($event)">
+        @for (r of sampleRates; track r) {
+          <option [value]="r" [selected]="r === project.rate()">{{ r }} Hz</option>
+        }
+        @if (!sampleRates.includes(project.rate())) {
+          <option [value]="project.rate()" selected>{{ project.rate() }} Hz</option>
+        }
+      </select>
+    </label>
+  </footer>
+
+  <app-export-dialog />
+  <app-about-dialog />
+
+  @if (dragging()) {
+    <div class="drop-veil" aria-hidden="true">
+      <div><i class="codicon codicon-cloud-upload"></i> Drop audio files to import them (they stay on this device)</div>
+    </div>
+  }
+
+  @if (project.toast(); as toast) {
+    <div class="toast" [attr.data-kind]="toast.kind" [attr.role]="toast.kind === 'error' ? 'alert' : 'status'">
+      <span>{{ toast.text }}</span>
+      <button type="button" class="icon-btn" aria-label="Dismiss" (click)="project.toast.set(null)">
+        <i class="codicon codicon-close" aria-hidden="true"></i>
+      </button>
+    </div>
+  }
+</div>

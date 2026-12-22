@@ -1,0 +1,144 @@
+@if (effect(); as fx) {
+  <form class="effect" (submit)="$event.preventDefault(); apply()">
+    <header class="fx-header">
+      <i class="codicon {{ fx.icon }}" aria-hidden="true"></i>
+      <div>
+        <h2>{{ fx.name }}</h2>
+        <p class="description">{{ fx.description }}</p>
+      </div>
+    </header>
+
+    <div class="scope" title="What the effect applies to">
+      <i class="codicon codicon-target" aria-hidden="true"></i>
+      <span>{{ scope() }}</span>
+    </div>
+
+    @if (fx.presets?.length) {
+      <label class="field">
+        <span class="label">Preset</span>
+        <select [value]="preset()" (change)="applyPreset($event)">
+          <option value="">Custom</option>
+          @for (p of fx.presets; track p.name) {
+            <option [value]="p.name">{{ p.name }}</option>
+          }
+        </select>
+      </label>
+    }
+
+    @for (p of fx.params; track p.key) {
+      @switch (p.kind) {
+        @case ('number') {
+          <div class="field">
+            <label class="label" [for]="'p-' + p.key">{{ p.label }}</label>
+            <div class="number">
+              <input
+                type="range"
+                [min]="p.min"
+                [max]="p.max"
+                [step]="p.step"
+                [value]="numberValue(p)"
+                [attr.aria-label]="p.label"
+                (input)="setNumber(p, $event)"
+              />
+              <span class="box">
+                <input
+                  [id]="'p-' + p.key"
+                  type="number"
+                  [min]="p.min"
+                  [max]="p.max"
+                  [step]="p.step"
+                  [value]="numberValue(p).toFixed(decimals(p))"
+                  (change)="setNumber(p, $event)"
+                />
+                @if (p.unit) {
+                  <span class="unit">{{ p.unit }}</span>
+                }
+              </span>
+            </div>
+            @if (p.help) {
+              <span class="help">{{ p.help }}</span>
+            }
+          </div>
+        }
+        @case ('select') {
+          <label class="field">
+            <span class="label">{{ p.label }}</span>
+            <select [value]="value(p)" (change)="setSelect(p.key, $event)">
+              @for (o of p.options; track o.value) {
+                <option [value]="o.value" [selected]="o.value === value(p)">{{ o.label }}</option>
+              }
+            </select>
+          </label>
+        }
+        @case ('bool') {
+          <label class="check">
+            <input type="checkbox" [checked]="value(p)" (change)="setBool(p.key, $event)" />
+            <span>{{ p.label }}</span>
+          </label>
+        }
+      }
+    }
+
+    <div class="actions">
+      @if (fx.params.length) {
+        <button type="button" class="btn" title="Back to the defaults" (click)="reset()">
+          <i class="codicon codicon-discard" aria-hidden="true"></i> Reset
+        </button>
+      }
+      <span class="spacer"></span>
+      @if (fx.kind === 'process') {
+        <button
+          type="button"
+          class="btn"
+          [title]="'Hear the first 6 seconds with the effect'"
+          [disabled]="busy() && !playback.previewing()"
+          (click)="preview()"
+        >
+          <i class="codicon" [class.codicon-play]="!playback.previewing()" [class.codicon-debug-stop]="playback.previewing()" aria-hidden="true"></i>
+          {{ playback.previewing() ? 'Stop' : 'Preview' }}
+        </button>
+      }
+      <button type="submit" class="btn btn-primary" [disabled]="busy() || !!project.task()">
+        @if (busy() && !playback.previewing()) {
+          <span class="spinner small"></span>
+        } @else {
+          <i class="codicon codicon-check" aria-hidden="true"></i>
+        }
+        {{ fx.kind === 'generate' ? 'Generate' : fx.kind === 'analyze' ? 'Measure' : 'Apply' }}
+      </button>
+    </div>
+
+    @if (results(); as rs) {
+      <div class="results">
+        @for (r of rs; track $index) {
+          <table>
+            <caption>{{ r.track }} <span class="faint">({{ r.duration.toFixed(3) }} s)</span></caption>
+            <tbody>
+              <tr><th>Integrated loudness</th><td class="mono">{{ r.lufs > -200 ? r.lufs.toFixed(2) + ' LUFS' : '−∞ LUFS' }}</td></tr>
+              <tr><th>Peak</th><td class="mono">{{ formatDb(r.peakDb) }}</td></tr>
+              <tr><th>RMS</th><td class="mono">{{ formatDb(r.rmsDb) }}</td></tr>
+              <tr><th>DC offset</th><td class="mono">{{ (r.dcOffset * 100).toFixed(4) }} %</td></tr>
+              <tr>
+                <th>Clipped samples</th>
+                <td class="mono" [class.bad]="r.clippedSamples > 0">{{ r.clippedSamples }}</td>
+              </tr>
+            </tbody>
+          </table>
+        } @empty {
+          <p class="faint">Nothing to measure.</p>
+        }
+      </div>
+    }
+
+    <footer class="source" title="Where the DSP of this effect comes from in Audacity">
+      <i class="codicon codicon-source-control" aria-hidden="true"></i>
+      <span class="mono">{{ fx.source }}</span>
+    </footer>
+  </form>
+} @else {
+  <div class="placeholder">
+    <i class="codicon codicon-wand" aria-hidden="true"></i>
+    <p>Pick an effect, a generator or an analyzer on the left.</p>
+    <p class="faint">Select a region of a track first (drag over its waveform), or nothing for the whole track.</p>
+  </div>
+}

@@ -1,0 +1,172 @@
+<div
+  class="view"
+  (wheel)="onWheel($event)"
+  (pointermove)="onPointerMove($event)"
+  (pointerup)="onPointerUp()"
+  (pointercancel)="onPointerUp()"
+>
+  <div #lanes class="lanes">
+    <div class="ruler-row">
+      <div class="corner" [style.width.px]="headerWidth">
+        <span class="mono">{{ project.tracks().length }} {{ project.tracks().length === 1 ? 'track' : 'tracks' }}</span>
+      </div>
+      <canvas
+        #ruler
+        class="ruler"
+        title="Click to place the cursor, drag to select a time range"
+        (pointerdown)="onRulerDown($event)"
+      ></canvas>
+    </div>
+
+    <div class="rows">
+      @for (track of project.tracks(); track track.id; let i = $index, first = $first, last = $last) {
+        <div class="row" [class.selected]="track.selected" [class.muted]="track.mute">
+          <div class="header" [style.width.px]="headerWidth" (click)="onHeaderClick($event, track)">
+            <div class="title">
+              <button
+                type="button"
+                class="icon-btn tiny"
+                title="Remove the track"
+                aria-label="Remove the track"
+                (click)="project.removeTrack(track.id)"
+              >
+                <i class="codicon codicon-close" aria-hidden="true"></i>
+              </button>
+              @if (editing() === track.id) {
+                <input
+                  #nameInput
+                  class="name-input"
+                  [value]="track.name"
+                  aria-label="Track name"
+                  (keydown.enter)="rename(track, nameInput.value)"
+                  (keydown.escape)="editing.set(null)"
+                  (blur)="rename(track, nameInput.value)"
+                  autofocus
+                />
+              } @else {
+                <span class="name" [title]="track.name + ' (double-click to rename)'" (dblclick)="editing.set(track.id)">{{
+                  track.name
+                }}</span>
+              }
+              <span class="order">
+                <button type="button" class="icon-btn tiny" title="Move up" aria-label="Move up" [disabled]="first" (click)="project.moveTrack(track.id, -1)">
+                  <i class="codicon codicon-chevron-up" aria-hidden="true"></i>
+                </button>
+                <button type="button" class="icon-btn tiny" title="Move down" aria-label="Move down" [disabled]="last" (click)="project.moveTrack(track.id, 1)">
+                  <i class="codicon codicon-chevron-down" aria-hidden="true"></i>
+                </button>
+              </span>
+            </div>
+            <div class="info">{{ describe(track) }}</div>
+            <div class="toggles">
+              <button
+                type="button"
+                class="toggle"
+                [attr.aria-pressed]="track.mute"
+                title="Mute"
+                (click)="project.updateTrack(track.id, { mute: !track.mute })"
+              >
+                Mute
+              </button>
+              <button
+                type="button"
+                class="toggle solo"
+                [attr.aria-pressed]="track.solo"
+                title="Solo"
+                (click)="project.updateTrack(track.id, { solo: !track.solo })"
+              >
+                Solo
+              </button>
+            </div>
+            <label class="slider" [title]="'Gain: ' + track.gainDb.toFixed(1) + ' dB'">
+              <i class="codicon codicon-unmute" aria-hidden="true"></i>
+              <input
+                type="range"
+                min="-36"
+                max="36"
+                step="0.5"
+                [value]="track.gainDb"
+                aria-label="Gain"
+                (input)="project.updateTrack(track.id, { gainDb: numberOf($event) })"
+                (dblclick)="project.updateTrack(track.id, { gainDb: 0 })"
+              />
+              <span class="mono value">{{ track.gainDb > 0 ? '+' : '' }}{{ track.gainDb.toFixed(1) }}</span>
+            </label>
+            <label class="slider" [title]="'Pan: ' + panLabel(track.pan)">
+              <span class="lr">L</span>
+              <input
+                type="range"
+                min="-1"
+                max="1"
+                step="0.01"
+                [value]="track.pan"
+                aria-label="Pan"
+                (input)="project.updateTrack(track.id, { pan: numberOf($event) })"
+                (dblclick)="project.updateTrack(track.id, { pan: 0 })"
+              />
+              <span class="lr">R</span>
+            </label>
+          </div>
+          <app-lane
+            class="lane"
+            [track]="track"
+            [rate]="project.rate()"
+            [scroll]="view.scroll()"
+            [pps]="view.pps()"
+            [selection]="project.selection()"
+            [colors]="colors()"
+            (pointerdown)="onLaneDown($event, i)"
+            (dblclick)="selectWholeTrack(track)"
+          />
+        </div>
+      } @empty {
+        <div class="empty">
+          <div class="empty-card">
+            <i class="codicon codicon-file-media big" aria-hidden="true"></i>
+            <h2>Edit audio, right here in your browser</h2>
+            <p>
+              Drop audio files here (WAV, MP3, FLAC, Ogg, M4A…), or open them. They are decoded and
+              processed on this device, by Audacity’s own DSP compiled to WebAssembly. Nothing is uploaded.
+            </p>
+            <div class="empty-actions">
+              <button type="button" class="btn btn-primary" (click)="openFiles.emit()">
+                <i class="codicon codicon-folder-opened" aria-hidden="true"></i> Open audio files
+              </button>
+              <button type="button" class="btn" (click)="record.emit()">
+                <i class="codicon codicon-record" aria-hidden="true"></i> Record
+              </button>
+              <button type="button" class="btn" (click)="generate.emit('tone')">
+                <i class="codicon codicon-symbol-event" aria-hidden="true"></i> Generate a tone
+              </button>
+            </div>
+          </div>
+        </div>
+      }
+    </div>
+
+    <div class="overlay" [style.left.px]="headerWidth">
+      @if (selectionBox(); as box) {
+        <div class="sel-edge" [style.left.px]="box.left"></div>
+        <div class="sel-edge" [style.left.px]="box.left + box.width"></div>
+      }
+      @if (cursorX() !== null && project.tracks().length) {
+        <div class="cursor" [style.left.px]="cursorX()"></div>
+      }
+      @if (playheadX() !== null) {
+        <div class="playhead" [style.left.px]="playheadX()"></div>
+      }
+    </div>
+  </div>
+
+  <div class="scrollbar-row" [class.hidden]="thumb().hidden">
+    <div [style.width.px]="headerWidth"></div>
+    <div #scrollbar class="scrollbar" (pointerdown)="onScrollbarDown($event)">
+      <div
+        class="thumb"
+        [style.left.%]="thumb().left"
+        [style.width.%]="thumb().width"
+        (pointerdown)="onThumbDown($event)"
+      ></div>
+    </div>
+  </div>
+</div>
