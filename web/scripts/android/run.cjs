@@ -71,6 +71,9 @@ function chromeInFront() {
   const browser = await chromium.connectOverCDP('http://localhost:9222');
   const context = browser.contexts()[0];
   const page = context.pages()[0] ?? (await context.newPage());
+  // Playwright makes Chrome save downloads where Playwright runs (a path that the phone has not):
+  // back to Chrome's own downloads.
+  await (await browser.newBrowserCDPSession()).send('Browser.setDownloadBehavior', { behavior: 'default' });
   const events = [];
   page.on('crash', () => events.push('PAGE CRASHED'));
   page.on('pageerror', (e) => events.push(`pageerror: ${e.message}`));
@@ -124,8 +127,7 @@ function chromeInFront() {
   screenshot(`${label}-imported`);
   if (!/^Imported/.test(imported)) return finish();
 
-  // Export to MP3. The file is kept as the page hands it to Chrome's downloads (which fail
-  // in this emulator for every site), to check it here.
+  // Export to MP3; the file is also kept as the page hands it to Chrome, to check it here.
   await page.evaluate(() => {
     const create = URL.createObjectURL;
     URL.createObjectURL = (blob) => {
