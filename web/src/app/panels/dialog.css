@@ -116,3 +116,44 @@ td {
 .license {
   font-size: 12px;
 }
+
+.row2 {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.ext {
+  padding-bottom: 7px;
+  color: var(--text-muted);
+}
+
+.inline {
+  display: flex;
+  gap: 14px;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.check input {
+  accent-color: var(--accent);
+}
+
+input[type='range'] {
+  accent-color: var(--accent);
+}
+
+.dialog form {
+  overflow-y: auto;
+  max-height: calc(100dvh - 60px);
+}

@@ -49,3 +49,11 @@ Thumbs.db
 /public/engine/audacity-engine.wasm
 /test-results
 /playwright-report
+/public/engine/audacity-codecs.js
+/public/engine/audacity-codecs.wasm
+/public/engine/audacity-ffmpeg.js
+/public/engine/audacity-ffmpeg.wasm
+
+# The root .gitignore ignores build.* and build-*: not these scripts.
+!/native/build.sh
+!/native/codecs/build-libs.sh

@@ -10,6 +10,7 @@ import {
 } from '@angular/core';
 
 import { effectById } from './core/effects';
+import { IMPORT_EXTENSIONS } from './core/formats';
 import { Engine } from './core/engine';
 import { formatTime } from './core/format';
 import { Playback } from './core/playback';
@@ -58,6 +59,8 @@ export class App {
   protected readonly themes = inject(ThemeService);
   protected readonly sampleRates = SAMPLE_RATES;
   protected readonly formatTime = formatTime;
+  /** Audacity's import extensions; any other file is tried too, when dropped. */
+  protected readonly accept = ['audio/*', 'video/*', ...IMPORT_EXTENSIONS.map((e) => `.${e}`)].join(',');
 
   private readonly prefs = readStored<LayoutPrefs>(LAYOUT_KEY) ?? {};
   private readonly narrowQuery = window.matchMedia(NARROW);

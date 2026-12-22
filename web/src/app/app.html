@@ -81,7 +81,7 @@
       <span>{{ playback.playing() ? 'Stop' : 'Play' }}</span>
     </button>
 
-    <input #file type="file" accept="audio/*,video/*,.wav,.mp3,.flac,.ogg,.opus,.m4a,.aac,.aif,.aiff,.webm" multiple hidden (change)="onFileChosen($event)" />
+    <input #file type="file" [accept]="accept" multiple hidden (change)="onFileChosen($event)" />
   </header>
 
   <div class="body">

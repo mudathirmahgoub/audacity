@@ -2,7 +2,10 @@ import { Injectable, computed, inject, signal } from '@angular/core';
 
 import { EffectDef, Params } from './effects';
 import { Analysis, Engine } from './engine';
-import { WavFormat, download, encodeWav } from './wav';
+import { resample } from './audio';
+import { Codecs } from './codecs';
+import { download } from './download';
+import { ExportFormat, OptionValues } from './formats';
 
 /**
  * A track of the project. Its audio is never changed in place: an edit makes
@@ -79,27 +82,6 @@ function fitChannels(channels: readonly Float32Array[], count: number): Float32A
   return Array.from({ length: count }, () => mono);
 }
 
-/** The sample rate written in the header of a WAV or FLAC file, if any. */
-function sniffSampleRate(bytes: ArrayBuffer): number | null {
-  const view = new DataView(bytes);
-  if (bytes.byteLength < 44) return null;
-  const tag = (offset: number) =>
-    String.fromCharCode(view.getUint8(offset), view.getUint8(offset + 1), view.getUint8(offset + 2), view.getUint8(offset + 3));
-  if (tag(0) === 'RIFF' && tag(8) === 'WAVE') {
-    let offset = 12;
-    while (offset + 8 <= bytes.byteLength) {
-      const size = view.getUint32(offset + 4, true);
-      if (tag(offset) === 'fmt ') return view.getUint32(offset + 12, true);
-      offset += 8 + size + (size % 2);
-    }
-  }
-  if (tag(0) === 'fLaC') {
-    // STREAMINFO: 20 bits of sample rate at byte 18 of the file.
-    return (view.getUint8(18) << 12) | (view.getUint8(19) << 4) | (view.getUint8(20) >> 4);
-  }
-  return null;
-}
-
 /**
  * The open project: its tracks, the selection, the clipboard and the history.
  * Every change of the audio goes through `commit`, and can be undone.
@@ -107,6 +89,7 @@ function sniffSampleRate(bytes: ArrayBuffer): number | null {
 @Injectable({ providedIn: 'root' })
 export class Project {
   private readonly engine = inject(Engine);
+  private readonly codecs = inject(Codecs);
 
   readonly rate = signal(44100);
   readonly tracks = signal<readonly Track[]>([]);
@@ -115,6 +98,8 @@ export class Project {
   readonly toast = signal<Toast | null>(null);
   /** What the engine is doing, e.g. "Applying Reverb…". */
   readonly task = signal<string | null>(null);
+  /** What the last import read, for the message and the tests. */
+  readonly lastImport = signal<{ file: string; info: string; decoder: string; rate: number; channels: number } | null>(null);
 
   private readonly undoStack = signal<readonly Snapshot[]>([]);
   private readonly redoStack = signal<readonly Snapshot[]>([]);
@@ -294,35 +279,59 @@ export class Project {
 
   // --- Import -----------------------------------------------------------------
 
+  /**
+   * Imports files as Audacity does: each with the importer that reads it
+   * (libsndfile, mpg123, Ogg Vorbis, FLAC, Opus, WavPack, else FFmpeg), all in
+   * the browser. The first file of an empty project sets its rate; the others
+   * are resampled to it.
+   */
   async importFiles(files: File[]): Promise<void> {
-    const audio = files.filter((f) => f.type.startsWith('audio/') || f.type.startsWith('video/') || /\.(wav|mp3|ogg|oga|opus|flac|m4a|aac|webm|aif|aiff|caf|mp4)$/i.test(f.name));
-    if (!audio.length) {
-      this.error('These files are not audio files.');
-      return;
-    }
-    for (const file of audio) {
+    let imported = 0;
+    const failed: string[] = [];
+    for (const file of files) {
       this.task.set(`Importing ${file.name}…`);
       try {
-        const bytes = await file.arrayBuffer();
-        if (!this.tracks().length) {
-          const rate = sniffSampleRate(bytes);
-          if (rate && rate >= 3000 && rate <= 384000) this.rate.set(rate);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let decoded;
+        try {
+          decoded = await this.codecs.decode(bytes.slice(), file.name);
+        } catch (e) {
+          // Last, what the browser itself decodes.
+          try {
+            const buffer = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(bytes.buffer.slice(0));
+            const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c).slice());
+            decoded = { channels, sampleRate: buffer.sampleRate, info: 'decoded by the browser', decoder: 'browser' };
+          } catch {
+            throw e;
+          }
         }
-        // Decoded by the browser, resampled to the rate of the project.
-        const context = new OfflineAudioContext(1, 1, this.rate());
-        const buffer = await context.decodeAudioData(bytes);
-        const channels = Array.from({ length: Math.min(buffer.numberOfChannels, 2) }, (_, c) =>
-          buffer.getChannelData(c).slice(),
-        );
+        if (!this.tracks().length && decoded.sampleRate >= 1000 && decoded.sampleRate <= 768000) {
+          this.rate.set(decoded.sampleRate);
+        }
+        const channels = await resample(decoded.channels, decoded.sampleRate, this.rate());
         const name = file.name.replace(/\.[^.]+$/, '');
         if (!this.tracks().length) this.name.set(name);
-        this.addTrack(name, channels, `Import “${file.name}”`);
+        if (channels.length <= 2) {
+          this.addTrack(name, channels, `Import “${file.name}”`);
+        } else {
+          // As Audacity 4: more than two channels are imported as mono tracks.
+          channels.forEach((c, i) => this.addTrack(`${name} (${i + 1})`, [c], `Import “${file.name}”`));
+        }
+        imported++;
+        this.lastImport.set({ file: file.name, info: decoded.info, decoder: decoded.decoder, rate: decoded.sampleRate, channels: decoded.channels.length });
       } catch (e) {
-        this.error(`${file.name} could not be decoded: ${(e as Error).message || 'unsupported format'}.`);
+        failed.push(`${file.name}: ${(e as Error).message}`);
       }
     }
     this.task.set(null);
-    if (this.tracks().length) this.info(`Imported ${audio.length === 1 ? audio[0].name : `${audio.length} files`}.`);
+    if (failed.length) {
+      this.error(`Could not import ${failed.join('; ')}`);
+    } else if (imported === 1) {
+      const last = this.lastImport()!;
+      this.info(`Imported ${last.file} (${last.info}, ${last.rate} Hz, ${last.channels === 1 ? 'mono' : last.channels === 2 ? 'stereo' : `${last.channels} channels`}).`);
+    } else if (imported) {
+      this.info(`Imported ${imported} files.`);
+    }
   }
 
   setRate(rate: number): void {
@@ -647,14 +656,47 @@ export class Project {
     return out;
   }
 
-  exportWav(options: { format: WavFormat; channels: 1 | 2; scope: 'all' | 'selection'; fileName: string }): void {
+  /**
+   * Exports the mix of the audible tracks (or of the selection) in `format`,
+   * at `rate`, with Audacity's options for it; all in the browser.
+   */
+  async exportFile(options: {
+    format: ExportFormat;
+    values: OptionValues;
+    sndfileFormat?: number;
+    extension: string;
+    rate: number;
+    channels: 1 | 2;
+    scope: 'all' | 'selection';
+    fileName: string;
+  }): Promise<boolean> {
+    const { format } = options;
     const { start, end } =
       options.scope === 'selection' && this.hasSelection() ? this.selection() : { start: 0, end: this.duration() };
-    const mix = this.mixdown(start, end, options.channels);
-    const blob = encodeWav(mix, this.rate(), options.format);
-    const name = options.fileName.toLowerCase().endsWith('.wav') ? options.fileName : `${options.fileName}.wav`;
-    download(blob, name);
-    this.info(`Exported ${name}.`);
+    this.task.set(`Exporting as ${format.name}…`);
+    try {
+      let mix = this.mixdown(start, end, options.channels);
+      mix = await resample(mix, this.rate(), options.rate);
+      const encoderOptions =
+        format.encoder === 'sndfile'
+          ? { format: options.sndfileFormat }
+          : (format.encoderOptions?.({ ...options.values, rate: options.rate }) ?? options.values);
+      const files = await this.codecs.encode(format.encoder, encoderOptions, mix, options.rate);
+      const base = options.fileName.replace(new RegExp(`\\.${options.extension}$`, 'i'), '');
+      const name = `${base}.${options.extension}`;
+      download(new Blob([files[0] as Uint8Array<ArrayBuffer>], { type: 'application/octet-stream' }), name);
+      if (files[1]) {
+        // The WavPack correction file, next to it.
+        download(new Blob([files[1] as Uint8Array<ArrayBuffer>], { type: 'application/octet-stream' }), `${base}.wvc`);
+      }
+      this.info(`Exported ${name}${files[1] ? ` and ${base}.wvc` : ''} (${format.name}).`);
+      return true;
+    } catch (e) {
+      this.error(`Export failed: ${(e as Error).message}`);
+      return false;
+    } finally {
+      this.task.set(null);
+    }
   }
 
   // --- Messages ---------------------------------------------------------------

@@ -1,5 +1,6 @@
 import { Injectable, inject, signal } from '@angular/core';
 
+import { resample } from './audio';
 import { Project } from './project';
 
 /**
@@ -98,17 +99,4 @@ export class Recorder {
     this.project.addTrack(`Recording ${count}`, channels, 'Record');
     this.level.set(0);
   }
-}
-
-async function resample(channels: Float32Array[], from: number, to: number): Promise<Float32Array[]> {
-  const length = Math.round((channels[0].length * to) / from);
-  const offline = new OfflineAudioContext(channels.length, Math.max(1, length), to);
-  const buffer = offline.createBuffer(channels.length, channels[0].length, from);
-  channels.forEach((c, i) => buffer.copyToChannel(c as Float32Array<ArrayBuffer>, i));
-  const source = offline.createBufferSource();
-  source.buffer = buffer;
-  source.connect(offline.destination);
-  source.start();
-  const rendered = await offline.startRendering();
-  return Array.from({ length: rendered.numberOfChannels }, (_, i) => rendered.getChannelData(i).slice());
 }

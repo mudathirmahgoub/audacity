@@ -1,0 +1,119 @@
+<dialog #dialog class="dialog" aria-labelledby="export-title">
+  <form method="dialog" (submit)="$event.preventDefault(); export()">
+    <h2 id="export-title"><i class="codicon codicon-export" aria-hidden="true"></i> Export audio</h2>
+
+    <div class="row2">
+      <label class="field grow">
+        <span>File name</span>
+        <input #name type="text" [value]="project.name()" required />
+      </label>
+      <span class="ext mono">.{{ extension() }}</span>
+    </div>
+
+    <label class="field">
+      <span>Format</span>
+      <select aria-label="Format" (change)="onFormatChange($event)">
+        @for (f of formats; track f.id) {
+          <option [value]="f.id" [selected]="f.id === format().id">{{ f.name }}</option>
+        }
+      </select>
+    </label>
+
+    @if (format().sndfile) {
+      @if (format().sndfile === 'other') {
+        <label class="field">
+          <span>Header</span>
+          <select aria-label="Header" (change)="setMajor($event)">
+            @for (m of majors(); track m.format) {
+              <option [value]="m.format" [selected]="m.format === major()">{{ m.name }}</option>
+            }
+          </select>
+        </label>
+      }
+      <label class="field">
+        <span>Encoding</span>
+        <select aria-label="Encoding" (change)="setEncoding($event)">
+          @for (e of encodings(); track e.format) {
+            <option [value]="e.format" [selected]="e.format === encoding()">{{ e.name }}</option>
+          }
+        </select>
+      </label>
+    }
+
+    @for (o of visibleOptions(); track o.key) {
+      @switch (o.kind) {
+        @case ('select') {
+          <label class="field">
+            <span>{{ o.label }}</span>
+            <select [attr.aria-label]="o.label" (change)="setOption(o, $event)">
+              @for (x of o.options; track x.value) {
+                <option [value]="x.value" [selected]="x.value === value(o)">{{ x.label }}</option>
+              }
+            </select>
+          </label>
+        }
+        @case ('range') {
+          <label class="field">
+            <span>{{ o.label }}: <span class="mono">{{ value(o) }}</span></span>
+            <input type="range" [min]="o.min" [max]="o.max" [step]="o.step" [value]="value(o)" [attr.aria-label]="o.label" (input)="setOption(o, $event)" />
+          </label>
+        }
+        @case ('bool') {
+          <label class="check">
+            <input type="checkbox" [checked]="value(o)" (change)="setOption(o, $event)" />
+            {{ o.label }}
+          </label>
+        }
+      }
+    }
+
+    <div class="row2">
+      <label class="field grow">
+        <span>Sample rate</span>
+        <select aria-label="Sample rate" (change)="setRate($event)">
+          @for (r of rates(); track r) {
+            <option [value]="r" [selected]="r === rate()">{{ r }} Hz</option>
+          }
+        </select>
+      </label>
+      <fieldset class="field">
+        <legend>Channels</legend>
+        <span class="inline">
+          <label><input type="radio" name="ch" [checked]="channels() === 1" (change)="channels.set(1)" /> Mono</label>
+          <label [class.disabled]="format().maxChannels < 2">
+            <input type="radio" name="ch" [disabled]="format().maxChannels < 2" [checked]="channels() === 2" (change)="channels.set(2)" /> Stereo
+          </label>
+        </span>
+      </fieldset>
+    </div>
+
+    <fieldset class="field">
+      <legend>Range</legend>
+      <span class="inline">
+        <label><input type="radio" name="scope" [checked]="scope() === 'all'" (change)="scope.set('all')" /> Whole project</label>
+        <label [class.disabled]="!project.hasSelection()">
+          <input type="radio" name="scope" [disabled]="!project.hasSelection()" [checked]="scope() === 'selection'" (change)="scope.set('selection')" />
+          Selection
+        </label>
+      </span>
+    </fieldset>
+
+    <p class="summary">
+      {{ formatTime(seconds()) }}, encoded in your browser with {{ format().library }}
+      @if (rate() !== project.rate()) {
+        (resampled from {{ project.rate() }} Hz)
+      }. The audible tracks are mixed with their gain and pan.
+    </p>
+    <div class="buttons">
+      <button type="button" class="btn" (click)="close()">Cancel</button>
+      <button type="submit" class="btn btn-primary" [disabled]="busy()">
+        @if (busy()) {
+          <span class="spinner small"></span>
+        } @else {
+          <i class="codicon codicon-desktop-download" aria-hidden="true"></i>
+        }
+        Export
+      </button>
+    </div>
+  </form>
+</dialog>
