@@ -23,11 +23,12 @@ let foreign: string[] = [];
 
 async function ready(page: Page) {
   foreign = [];
+  const appHost = new URL(test.info().project.use.baseURL ?? 'http://localhost/').hostname;
   page.on('request', (r) => {
     const url = new URL(r.url());
-    if (url.hostname !== 'localhost' && url.protocol !== 'blob:' && url.protocol !== 'data:') foreign.push(url.href);
+    if (url.hostname !== appHost && url.protocol !== 'blob:' && url.protocol !== 'data:') foreign.push(url.href);
   });
-  await page.goto('/');
+  await page.goto('./');
   await expect(page.getByRole('status').first()).toContainText('Ready', { timeout: 20_000 });
 }
 
