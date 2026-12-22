@@ -40,6 +40,8 @@ export class Lane {
   readonly pps = input.required<number>();
   readonly selection = input.required<Selection>();
   readonly colors = input.required<WaveColors>();
+  /** Time goes down (on a phone): drawn transposed. */
+  readonly vertical = input(false);
 
   private readonly canvas = viewChild.required<ElementRef<HTMLCanvasElement>>('canvas');
   private readonly size = signal({ width: 0, height: 0, dpr: 1 });
@@ -64,15 +66,21 @@ export class Lane {
     const pps = this.pps();
     const sel = this.selection();
     const colors = this.colors();
+    const vertical = this.vertical();
     if (!width || !height) return;
     const canvas = this.canvas().nativeElement;
-    const w = Math.round(width * dpr);
-    const h = Math.round(height * dpr);
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
+    const cw = Math.round(width * dpr);
+    const ch = Math.round(height * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
     }
     const g = canvas.getContext('2d', { alpha: false })!;
+    // Drawn along x (time) and y (amplitude); vertical, transposed: time goes down, the first
+    // channel is on the left.
+    g.setTransform(vertical ? 0 : 1, vertical ? 1 : 0, vertical ? 1 : 0, vertical ? 0 : 1, 0, 0);
+    const w = vertical ? ch : cw;
+    const h = vertical ? cw : ch;
     g.fillStyle = colors.background;
     g.fillRect(0, 0, w, h);
 

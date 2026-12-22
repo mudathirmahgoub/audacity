@@ -326,3 +326,147 @@
 .row.narrow .header {
   padding-right: 4px;
 }
+
+/* --- Without headers: the name of each track over its lane ---------------------------- */
+
+.corner.hidden {
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+}
+
+.row {
+  position: relative;
+}
+
+.lane-name {
+  position: absolute;
+  top: 4px;
+  left: 6px;
+  z-index: 1;
+  max-width: calc(100% - 12px);
+  overflow: hidden;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--surface-1) 85%, transparent);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.lane-name.selected {
+  color: var(--accent);
+}
+
+/* --- Time going down (a phone): tracks are columns ------------------------------------- */
+
+.view.vertical {
+  flex-direction: row;
+}
+
+.vertical .lanes {
+  flex-direction: row;
+}
+
+.vertical .ruler-row {
+  flex-direction: column;
+  width: 52px;
+  height: auto;
+  border-right: 1px solid var(--border);
+  border-bottom: 0;
+}
+
+.vertical .corner {
+  padding: 0 4px;
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 10px;
+}
+
+.vertical .ruler {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  cursor: row-resize;
+}
+
+.vertical .rows {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.vertical .row {
+  flex: 1;
+  flex-direction: column;
+  min-width: 96px;
+  height: auto;
+  border-right: 1px solid var(--border);
+  border-bottom: 0;
+}
+
+.vertical .header {
+  flex: none;
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.vertical .row.selected .header {
+  box-shadow: inset 0 3px 0 var(--accent);
+}
+
+.vertical .lane {
+  flex: 1;
+  min-height: 0;
+  cursor: row-resize;
+}
+
+.vertical .cursor,
+.vertical .playhead,
+.vertical .sel-edge {
+  top: auto;
+  right: 0;
+  bottom: auto;
+  left: 0;
+  width: auto;
+  height: 1px;
+}
+
+.vertical .playhead {
+  height: 2px;
+  margin: -1px 0 0;
+}
+
+.vertical .playhead::before {
+  top: -5px;
+  left: 0;
+  border: 6px solid transparent;
+  border-left: 8px solid var(--playhead);
+}
+
+.vertical .scrollbar-row {
+  flex-direction: column;
+  width: 14px;
+  height: auto;
+  border-top: 0;
+  border-left: 1px solid var(--border);
+}
+
+.vertical .scrollbar {
+  margin: 6px 3px;
+}
+
+.vertical .thumb {
+  top: auto;
+  right: 0;
+  bottom: auto;
+  left: 0;
+  min-width: 0;
+  min-height: 24px;
+}

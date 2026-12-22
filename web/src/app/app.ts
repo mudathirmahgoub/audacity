@@ -218,6 +218,7 @@ export class App {
   protected pickEffect(id: string): void {
     this.effectId.set(id);
     this.tab.set('effect');
+    this.view.panelOpen.set(true);
     if (this.narrow()) this.sidebarOpen.set(false);
   }
 

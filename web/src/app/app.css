@@ -483,3 +483,17 @@
 .narrow .brand img {
   height: 28px;
 }
+
+/* The panel, hidden (at first on a phone) with the toolbar's button. */
+.panel.collapsed,
+.splitter.collapsed {
+  display: none;
+}
+
+.tabs .spacer {
+  flex: 1;
+}
+
+.tabs .icon-btn {
+  align-self: center;
+}

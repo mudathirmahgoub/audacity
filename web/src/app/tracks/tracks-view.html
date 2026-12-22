@@ -1,5 +1,6 @@
 <div
   class="view"
+  [class.vertical]="vertical()"
   (wheel)="onWheel($event)"
   (pointermove)="onPointerMove($event)"
   (pointerup)="onPointerUp()"
@@ -7,7 +8,12 @@
 >
   <div #lanes class="lanes">
     <div class="ruler-row">
-      <div class="corner" [style.width.px]="headerWidth()">
+      <div
+        class="corner"
+        [class.hidden]="!view.trackHeaders()"
+        [style.width.px]="vertical() ? rulerWidth : headerWidth()"
+        [style.height.px]="vertical() ? headerHeight() : null"
+      >
         <span class="mono">{{ project.tracks().length }} {{ project.tracks().length === 1 ? 'track' : 'tracks' }}</span>
       </div>
       <canvas
@@ -21,7 +27,13 @@
     <div class="rows">
       @for (track of project.tracks(); track track.id; let i = $index, first = $first, last = $last) {
         <div class="row" [class.selected]="track.selected" [class.muted]="track.mute" [class.narrow]="narrow()">
-          <div class="header" [style.width.px]="headerWidth()" (click)="onHeaderClick($event, track)">
+          @if (view.trackHeaders()) {
+          <div
+            class="header"
+            [style.width.px]="vertical() ? null : headerWidth()"
+            [style.height.px]="vertical() ? headerHeight() : null"
+            (click)="onHeaderClick($event, track)"
+          >
             <div class="title">
               <button
                 type="button"
@@ -107,6 +119,7 @@
               <span class="lr">R</span>
             </label>
           </div>
+          }
           <app-lane
             class="lane"
             [track]="track"
@@ -115,9 +128,13 @@
             [pps]="view.pps()"
             [selection]="project.selection()"
             [colors]="colors()"
+            [vertical]="vertical()"
             (pointerdown)="onLaneDown($event, i)"
             (dblclick)="selectWholeTrack(track)"
           />
+          @if (!view.trackHeaders()) {
+            <span class="lane-name" [class.selected]="track.selected">{{ track.name }}</span>
+          }
         </div>
       } @empty {
         <div class="empty">
@@ -144,27 +161,37 @@
       }
     </div>
 
-    <div class="overlay" [style.left.px]="headerWidth()">
+    <div
+      class="overlay"
+      [style.left.px]="vertical() ? rulerWidth : headerWidth()"
+      [style.top.px]="vertical() ? headerHeight() : 0"
+    >
       @if (selectionBox(); as box) {
-        <div class="sel-edge" [style.left.px]="box.left"></div>
-        <div class="sel-edge" [style.left.px]="box.left + box.width"></div>
+        <div class="sel-edge" [style.left.px]="vertical() ? null : box.left" [style.top.px]="vertical() ? box.left : null"></div>
+        <div
+          class="sel-edge"
+          [style.left.px]="vertical() ? null : box.left + box.width"
+          [style.top.px]="vertical() ? box.left + box.width : null"
+        ></div>
       }
       @if (cursorX() !== null && project.tracks().length) {
-        <div class="cursor" [style.left.px]="cursorX()"></div>
+        <div class="cursor" [style.left.px]="vertical() ? null : cursorX()" [style.top.px]="vertical() ? cursorX() : null"></div>
       }
       @if (playheadX() !== null) {
-        <div class="playhead" [style.left.px]="playheadX()"></div>
+        <div class="playhead" [style.left.px]="vertical() ? null : playheadX()" [style.top.px]="vertical() ? playheadX() : null"></div>
       }
     </div>
   </div>
 
   <div class="scrollbar-row" [class.hidden]="thumb().hidden">
-    <div [style.width.px]="headerWidth()"></div>
+    <div [style.width.px]="vertical() ? null : headerWidth()" [style.height.px]="vertical() ? headerHeight() : null"></div>
     <div #scrollbar class="scrollbar" (pointerdown)="onScrollbarDown($event)">
       <div
         class="thumb"
-        [style.left.%]="thumb().left"
-        [style.width.%]="thumb().width"
+        [style.left.%]="vertical() ? null : thumb().start"
+        [style.width.%]="vertical() ? null : thumb().size"
+        [style.top.%]="vertical() ? thumb().start : null"
+        [style.height.%]="vertical() ? thumb().size : null"
         (pointerdown)="onThumbDown($event)"
       ></div>
     </div>

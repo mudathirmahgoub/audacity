@@ -5,17 +5,40 @@ import { Project } from './project';
 const MIN_PPS = 0.5;
 const MAX_PPS = 200_000;
 
-/** The horizontal view of the tracks: zoom (pixels per second) and scroll. */
+/** A phone: the waveform goes down, and the track headers and the panel start hidden. */
+const PHONE = '(max-width: 599px)';
+
+/**
+ * The view of the tracks: zoom (pixels per second) and scroll along the time
+ * axis, which goes right, or down on a phone; and what is shown.
+ */
 @Injectable({ providedIn: 'root' })
 export class ViewState {
   private readonly project = inject(Project);
 
   /** Pixels per second. */
   readonly pps = signal(100);
-  /** The time at the left edge, in seconds. */
+  /** The time at the start (left, or top) of the lanes, in seconds. */
   readonly scroll = signal(0);
-  /** The width of the lanes, in CSS pixels. */
+  /** The length of the lanes along the time axis, in CSS pixels. */
   readonly width = signal(800);
+
+  private readonly phoneQuery = window.matchMedia(PHONE);
+  readonly phone = signal(this.phoneQuery.matches);
+  /** Time goes down, tracks are columns: on a phone. */
+  readonly vertical = computed(() => this.phone());
+  /** The headers of the tracks (name, mute, solo, gain, pan): hidden at first on a phone. */
+  readonly trackHeaders = signal(!this.phoneQuery.matches);
+  /** The panel of the effects and the history: hidden at first on a phone. */
+  readonly panelOpen = signal(!this.phoneQuery.matches);
+
+  constructor() {
+    this.phoneQuery.addEventListener('change', (e) => {
+      this.phone.set(e.matches);
+      this.trackHeaders.set(!e.matches);
+      this.panelOpen.set(!e.matches);
+    });
+  }
 
   readonly visibleDuration = computed(() => this.width() / this.pps());
   /** What can be scrolled to: the project, and some room after it. */

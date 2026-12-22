@@ -18,10 +18,12 @@ import { ViewState } from '../core/view';
 import { Lane } from './lane';
 import { WaveColors, rulerLabel, rulerStep } from './waveform';
 
-/** The width of the track headers: narrower on a phone. */
+/** The track headers: beside the lanes (narrower on a phone), or above them when time goes down. */
 const HEADER_WIDTH = 188;
-const NARROW_HEADER_WIDTH = 124;
-const NARROW = '(max-width: 599px)';
+const PHONE_HEADER_WIDTH = 124;
+const VERTICAL_HEADER_HEIGHT = 128;
+/** The ruler, beside the lanes when time goes down. */
+const VERTICAL_RULER_WIDTH = 52;
 
 interface Drag {
   kind: 'select' | 'ruler' | 'thumb';
@@ -30,6 +32,7 @@ interface Drag {
   toggle: boolean;
   moved: boolean;
   startX: number;
+  startY: number;
   startScroll: number;
 }
 
@@ -51,9 +54,16 @@ export class TracksView {
   readonly record = output<void>();
   readonly generate = output<string>();
 
-  private readonly narrowQuery = window.matchMedia(NARROW);
-  protected readonly narrow = signal(this.narrowQuery.matches);
-  protected readonly headerWidth = computed(() => (this.narrow() ? NARROW_HEADER_WIDTH : HEADER_WIDTH));
+  protected readonly vertical = this.view.vertical;
+  protected readonly narrow = this.view.phone;
+  protected readonly rulerWidth = VERTICAL_RULER_WIDTH;
+  /** Beside the lanes: the width of the headers; above them (time going down): their height. */
+  protected readonly headerWidth = computed(() =>
+    this.vertical() || !this.view.trackHeaders() ? 0 : this.view.phone() ? PHONE_HEADER_WIDTH : HEADER_WIDTH,
+  );
+  protected readonly headerHeight = computed(() => (this.vertical() && this.view.trackHeaders() ? VERTICAL_HEADER_HEIGHT : 0));
+  /** Where the time axis starts, from the top left of the lanes. */
+  private readonly axisOffset = computed(() => (this.vertical() ? this.headerHeight() : this.headerWidth()));
   private readonly ruler = viewChild<ElementRef<HTMLCanvasElement>>('ruler');
   private readonly lanesArea = viewChild.required<ElementRef<HTMLElement>>('lanes');
   private readonly scrollbar = viewChild<ElementRef<HTMLElement>>('scrollbar');
@@ -93,20 +103,19 @@ export class TracksView {
     const extent = this.view.extent();
     const visible = this.view.visibleDuration();
     const ratio = Math.min(1, visible / extent);
-    return { left: (this.view.scroll() / extent) * 100, width: Math.max(2, ratio * 100), hidden: ratio >= 0.999 };
+    return { start: (this.view.scroll() / extent) * 100, size: Math.max(2, ratio * 100), hidden: ratio >= 0.999 };
   });
 
   constructor() {
     const host = inject(ElementRef<HTMLElement>);
-    this.narrowQuery.addEventListener('change', (e) => this.narrow.set(e.matches));
     afterNextRender(() => {
-      const observer = new ResizeObserver(() => {
-        const lanes = this.lanesArea().nativeElement.getBoundingClientRect();
-        this.view.width.set(Math.max(100, lanes.width - this.headerWidth()));
-        const ruler = this.ruler()?.nativeElement.getBoundingClientRect();
-        if (ruler) this.rulerSize.set({ width: ruler.width, height: ruler.height, dpr: window.devicePixelRatio || 1 });
-      });
-      observer.observe(host.nativeElement);
+      new ResizeObserver(() => this.measure()).observe(host.nativeElement);
+    });
+    // The headers shown or hidden, the axis turned: measured again, after the layout.
+    effect(() => {
+      this.axisOffset();
+      this.vertical();
+      requestAnimationFrame(() => this.measure());
     });
     effect(() => this.drawRuler());
     // Follows the playhead.
@@ -115,6 +124,15 @@ export class TracksView {
       if (p !== null && !this.playback.previewing()) this.view.reveal(p);
     });
     effect(() => this.playback.updateMix(this.project.tracks()));
+  }
+
+  /** The length of the lanes along the time axis, and the size of the ruler. */
+  private measure(): void {
+    const lanes = this.lanesArea().nativeElement.getBoundingClientRect();
+    const length = this.vertical() ? lanes.height : lanes.width;
+    this.view.width.set(Math.max(100, length - this.axisOffset()));
+    const ruler = this.ruler()?.nativeElement.getBoundingClientRect();
+    if (ruler) this.rulerSize.set({ width: ruler.width, height: ruler.height, dpr: window.devicePixelRatio || 1 });
   }
 
   // --- Ruler ------------------------------------------------------------------
@@ -138,6 +156,10 @@ export class TracksView {
     const g = canvas.getContext('2d')!;
     g.fillStyle = css.getPropertyValue('--surface-1');
     g.fillRect(0, 0, w, h);
+    if (this.vertical()) {
+      this.drawVerticalRuler(g, w, h, dpr, css, colors.selected);
+      return;
+    }
     if (sel.end > sel.start) {
       g.fillStyle = colors.selected;
       const x0 = (sel.start - t0) * pps * dpr;
@@ -165,18 +187,53 @@ export class TracksView {
     g.fillRect(0, h - dpr, w, dpr);
   }
 
-  // --- Pointer ----------------------------------------------------------------
-
-  private laneX(event: PointerEvent | MouseEvent): number {
-    const rect = this.lanesArea().nativeElement.getBoundingClientRect();
-    return event.clientX - rect.left - this.headerWidth();
+  /** Time going down: the ruler beside the lanes, its labels across. */
+  private drawVerticalRuler(g: CanvasRenderingContext2D, w: number, h: number, dpr: number, css: CSSStyleDeclaration, selected: string): void {
+    const t0 = this.view.scroll();
+    const pps = this.view.pps();
+    const sel = this.project.selection();
+    // The ruler starts where the lanes do, below the corner over the headers.
+    const top = 0;
+    if (sel.end > sel.start) {
+      g.fillStyle = selected;
+      g.fillRect(0, top + (sel.start - t0) * pps * dpr, w, (sel.end - sel.start) * pps * dpr);
+    }
+    const step = rulerStep(pps, 56);
+    const minor = step / 5;
+    const t1 = t0 + this.view.width() / pps;
+    g.fillStyle = css.getPropertyValue('--text-faint');
+    for (let t = Math.floor(t0 / minor) * minor; t <= t1; t += minor) {
+      const y = Math.round(top + (t - t0) * pps * dpr);
+      const major = Math.abs(t / step - Math.round(t / step)) < 1e-6;
+      const tick = (major ? 9 : 4) * dpr;
+      g.fillRect(w - tick, y, tick, Math.max(1, dpr));
+    }
+    g.fillStyle = css.getPropertyValue('--text-muted');
+    g.font = `${10 * dpr}px ${css.getPropertyValue('--font-mono')}`;
+    g.textBaseline = 'top';
+    for (let t = Math.floor(t0 / step) * step; t <= t1; t += step) {
+      const y = Math.round(top + (t - t0) * pps * dpr);
+      if (t >= 0) g.fillText(rulerLabel(t + 1e-9, step), 3 * dpr, y + 3 * dpr);
+    }
+    g.fillStyle = css.getPropertyValue('--border');
+    g.fillRect(w - dpr, 0, dpr, h);
   }
 
-  private trackIndexAt(clientY: number): number {
+  // --- Pointer ----------------------------------------------------------------
+
+  /** The position of the pointer along the time axis, from the start of the lanes. */
+  private laneX(event: PointerEvent | MouseEvent): number {
+    const rect = this.lanesArea().nativeElement.getBoundingClientRect();
+    return this.vertical() ? event.clientY - rect.top - this.axisOffset() : event.clientX - rect.left - this.axisOffset();
+  }
+
+  /** The track under the pointer: by rows, or by columns when time goes down. */
+  private trackIndexAt(event: PointerEvent): number {
     const rows = this.lanesArea().nativeElement.querySelectorAll<HTMLElement>('.row');
     let index = 0;
     rows.forEach((row, i) => {
-      if (clientY >= row.getBoundingClientRect().top) index = i;
+      const r = row.getBoundingClientRect();
+      if (this.vertical() ? event.clientX >= r.left : event.clientY >= r.top) index = i;
     });
     return index;
   }
@@ -206,37 +263,38 @@ export class TracksView {
         this.project.selectTracks(new Set([tracks[index].id]));
       }
     }
-    this.drag = { kind: 'select', anchorTime, anchorTrack: index, toggle: toggle || event.shiftKey, moved: false, startX: event.clientX, startScroll: 0 };
+    this.drag = { kind: 'select', anchorTime, anchorTrack: index, toggle: toggle || event.shiftKey, moved: false, startX: event.clientX, startY: event.clientY, startScroll: 0 };
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
   }
 
   protected onRulerDown(event: PointerEvent): void {
     if (event.button !== 0) return;
     const t = this.view.timeAt(this.laneX(event));
-    this.drag = { kind: 'ruler', anchorTime: t, anchorTrack: 0, toggle: false, moved: false, startX: event.clientX, startScroll: 0 };
+    this.drag = { kind: 'ruler', anchorTime: t, anchorTrack: 0, toggle: false, moved: false, startX: event.clientX, startY: event.clientY, startScroll: 0 };
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
   }
 
   protected onThumbDown(event: PointerEvent): void {
     event.stopPropagation();
-    this.drag = { kind: 'thumb', anchorTime: 0, anchorTrack: 0, toggle: false, moved: false, startX: event.clientX, startScroll: this.view.scroll() };
+    this.drag = { kind: 'thumb', anchorTime: 0, anchorTrack: 0, toggle: false, moved: false, startX: event.clientX, startY: event.clientY, startScroll: this.view.scroll() };
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
   }
 
   protected onScrollbarDown(event: PointerEvent): void {
     const bar = this.scrollbar()?.nativeElement.getBoundingClientRect();
     if (!bar) return;
-    const ratio = (event.clientX - bar.left) / bar.width;
+    const ratio = this.vertical() ? (event.clientY - bar.top) / bar.height : (event.clientX - bar.left) / bar.width;
     this.view.setScroll(ratio * this.view.extent() - this.view.visibleDuration() / 2);
   }
 
   protected onPointerMove(event: PointerEvent): void {
     const drag = this.drag;
     if (!drag) return;
-    if (Math.abs(event.clientX - drag.startX) > 3) drag.moved = true;
+    const along = this.vertical() ? event.clientY - drag.startY : event.clientX - drag.startX;
+    if (Math.abs(along) > 3) drag.moved = true;
     if (drag.kind === 'thumb') {
       const bar = this.scrollbar()?.nativeElement.getBoundingClientRect();
-      if (bar) this.view.setScroll(drag.startScroll + ((event.clientX - drag.startX) / bar.width) * this.view.extent());
+      if (bar) this.view.setScroll(drag.startScroll + (along / (this.vertical() ? bar.height : bar.width)) * this.view.extent());
       return;
     }
     const x = this.laneX(event);
@@ -249,7 +307,7 @@ export class TracksView {
     this.project.select(drag.anchorTime, t);
     if (drag.kind === 'select' && !drag.toggle) {
       const tracks = this.project.tracks();
-      const i = this.trackIndexAt(event.clientY);
+      const i = this.trackIndexAt(event);
       const [a, b] = [Math.min(i, drag.anchorTrack), Math.max(i, drag.anchorTrack)];
       this.project.selectTracks(new Set(tracks.slice(a, b + 1).map((tr) => tr.id)));
     }
@@ -287,6 +345,12 @@ export class TracksView {
       event.preventDefault();
       const anchor = this.view.timeAt(this.laneX(event));
       this.view.zoom(Math.exp(-event.deltaY * 0.0025), anchor);
+      return;
+    }
+    if (this.vertical()) {
+      // Time goes down: the wheel scrolls in time.
+      event.preventDefault();
+      this.view.setScroll(this.view.scroll() + (event.deltaY || event.deltaX) / this.view.pps());
       return;
     }
     const horizontal = event.shiftKey ? event.deltaY || event.deltaX : event.deltaX;

@@ -167,9 +167,6 @@ test.describe('export', () => {
       await page.locator('#p-duration').dispatchEvent('change');
       await page.getByRole('button', { name: 'Generate', exact: true }).click();
       await expect(page.locator('.row')).toHaveCount(1);
-      await page.locator('.row .name').first().dblclick();
-      await page.locator('.name-input').fill('export-test');
-      await page.locator('.name-input').press('Enter');
 
       await page.getByRole('button', { name: 'Export', exact: true }).click();
       const dialog = page.locator('dialog[open]');

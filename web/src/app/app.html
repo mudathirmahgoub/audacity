@@ -137,6 +137,28 @@
             <button
               type="button"
               class="icon-btn"
+              [title]="view.trackHeaders() ? 'Hide the track controls (mute, solo, gain, pan)' : 'Show the track controls (mute, solo, gain, pan)'"
+              aria-label="Track controls"
+              [attr.aria-pressed]="view.trackHeaders()"
+              (click)="view.trackHeaders.set(!view.trackHeaders())"
+            >
+              <i class="codicon codicon-settings" aria-hidden="true"></i>
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              [title]="view.panelOpen() ? 'Hide the effect and history panel' : 'Show the effect and history panel'"
+              aria-label="Effect and history panel"
+              [attr.aria-pressed]="view.panelOpen()"
+              (click)="view.panelOpen.set(!view.panelOpen())"
+            >
+              <i class="codicon codicon-layout-panel" aria-hidden="true"></i>
+            </button>
+          </div>
+          <div class="group">
+            <button
+              type="button"
+              class="icon-btn"
               title="Loop the playback (Shift + Space)"
               aria-label="Loop"
               [attr.aria-pressed]="playback.looping()"
@@ -169,13 +191,14 @@
 
       <div
         class="splitter"
+        [class.collapsed]="!view.panelOpen()"
         role="separator"
         aria-orientation="vertical"
         aria-label="Resize the panel"
         (pointerdown)="onSplitterDown($event)"
       ></div>
 
-      <section class="panel" aria-label="Effect and history" [style.--panel-size.px]="panelSize()">
+      <section class="panel" [class.collapsed]="!view.panelOpen()" aria-label="Effect and history" [style.--panel-size.px]="panelSize()">
         <div class="tabs" role="tablist">
           <button type="button" role="tab" class="tab" [attr.aria-selected]="tab() === 'effect'" (click)="tab.set('effect')">
             <i class="codicon codicon-wand" aria-hidden="true"></i>
@@ -187,6 +210,10 @@
             @if (project.history().labels.length) {
               <span class="badge">{{ project.history().current }}</span>
             }
+          </button>
+          <span class="spacer"></span>
+          <button type="button" class="icon-btn" title="Hide the panel" aria-label="Hide the panel" (click)="view.panelOpen.set(false)">
+            <i class="codicon codicon-close" aria-hidden="true"></i>
           </button>
         </div>
         <div class="tabpanel" role="tabpanel">
